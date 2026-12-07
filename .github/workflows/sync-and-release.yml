@@ -25,7 +25,7 @@ on:
 permissions:
   contents: write
   issues: write
-  actions: read
+  actions: write
 
 concurrency:
   group: sync-and-release
@@ -43,6 +43,29 @@ jobs:
       release_version: ${{ steps.check-release.outputs.release_version }}
       is_prerelease: ${{ steps.check-release.outputs.is_prerelease }}
     steps:
+      - name: Disable upstream multi-arch workflows & cancel active runs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          echo "Disabling inherited upstream workflows so only Windows/Linux amd64 sync-and-release runs..."
+          WF_IDS=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows?per_page=100" \
+            --jq '.workflows[] | select(.path != ".github/workflows/sync-and-release.yml" and .state == "active") | .id' || true)
+          for wf_id in ${WF_IDS}; do
+            echo "Disabling workflow ID ${wf_id}..."
+            gh api -X PUT "/repos/${GITHUB_REPOSITORY}/actions/workflows/${wf_id}/disable" || true
+          done
+
+          echo "Cancelling any queued or in-progress runs from other workflows..."
+          RUN_IDS=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs?per_page=50" \
+            --jq ".workflow_runs[] | select(.id != ${GITHUB_RUN_ID} and .status != \"completed\") | .id" || true)
+          for run_id in ${RUN_IDS}; do
+            echo "Cancelling run ID ${run_id}..."
+            gh api -X POST "/repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/cancel" || true
+          done
+
       - name: Checkout fork master
         uses: actions/checkout@v7
         with:
@@ -140,7 +163,7 @@ jobs:
             RELEASE_EXISTS="false"
           fi
 
-          if [[ "${RELEASE_EXISTS}" == "false" || "${INPUT_FORCE_RELEASE}" == "true" || "${GITHUB_EVENT_NAME}" == "push" ]]; then
+          if [[ "${RELEASE_EXISTS}" == "false" || "${INPUT_FORCE_RELEASE}" == "true" ]]; then
             SHOULD_RELEASE="true"
           else
             SHOULD_RELEASE="false"
