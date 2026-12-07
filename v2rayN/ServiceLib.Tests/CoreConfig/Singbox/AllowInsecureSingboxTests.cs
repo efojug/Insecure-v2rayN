@@ -77,6 +77,47 @@ public class AllowInsecureSingboxTests : CoreConfigSingboxServiceTestsBase
     }
 
     [Test]
+    [Arguments("vmess://01234567-89ab-cdef-0123-456789abcdef@vmess.example.com:443?encryption=auto&security=tls&sni=vmess.example.com&allowInsecure=1#vmess-std", EConfigType.VMess)]
+    [Arguments("vmess://01234567-89ab-cdef-0123-456789abcdef@vmess.example.com:443?encryption=auto&security=tls&insecure=true#vmess-std2", EConfigType.VMess)]
+    [Arguments("hy2://pass@hy2.example.com:443?sni=hy2.example.com&insecure=true#hy2-1", EConfigType.Hysteria2)]
+    [Arguments("hysteria2://pass@hy2.example.com:443?sni=hy2.example.com&allowInsecure=1#hy2-2", EConfigType.Hysteria2)]
+    [Arguments("tuic://01234567-89ab-cdef-0123-456789abcdef:pass@tuic.example.com:443?sni=tuic.example.com&allow_insecure=true#tuic-1", EConfigType.TUIC)]
+    [Arguments("tuic://01234567-89ab-cdef-0123-456789abcdef:pass@tuic.example.com:443?sni=tuic.example.com&insecure=1#tuic-2", EConfigType.TUIC)]
+    [Arguments("anytls://pass@anytls.example.com:443/?sni=anytls.example.com&insecure=true#anytls-1", EConfigType.Anytls)]
+    [Arguments("anytls://pass@anytls.example.com:443/?sni=anytls.example.com&allowInsecure=1#anytls-2", EConfigType.Anytls)]
+    public async Task AllTlsProtocols_Resolve_ShouldAcceptAllowInsecureVariants(string uri, EConfigType expectedType)
+    {
+        var resolved = FmtHandler.ResolveConfig(uri, out var msg);
+
+        await resolved.Should().NotBeNull().Because($"uri: {uri}, msg: {msg}");
+        await resolved!.ConfigType.Should().BeEqualTo(expectedType);
+        await resolved.GetAllowInsecure(false).Should().BeTrue();
+    }
+
+    [Test]
+    public async Task VmessJsonFmt_ShouldAcceptTrueStringForInsecure()
+    {
+        var vmessJson = JsonUtils.Serialize(new VmessQRCode
+        {
+            v = 2,
+            ps = "vmess-json",
+            add = "vmess.example.com",
+            port = 443,
+            id = "01234567-89ab-cdef-0123-456789abcdef",
+            net = "tcp",
+            tls = "tls",
+            insecure = "true",
+        });
+        var uri = $"vmess://{Utils.Base64Encode(vmessJson)}";
+
+        var resolved = FmtHandler.ResolveConfig(uri, out var msg);
+
+        await resolved.Should().NotBeNull().Because(msg);
+        await resolved!.ConfigType.Should().BeEqualTo(EConfigType.VMess);
+        await resolved.GetAllowInsecure(false).Should().BeTrue();
+    }
+
+    [Test]
     public async Task CoreUrls_V2rayN_ShouldPointToForkRepository()
     {
         await Global.CoreUrls[ECoreType.v2rayN].Should().BeEqualTo("efojug/Insecure-v2rayN");

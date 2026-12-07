@@ -140,7 +140,7 @@ jobs:
             RELEASE_EXISTS="false"
           fi
 
-          if [[ "${RELEASE_EXISTS}" == "false" || "${INPUT_FORCE_RELEASE}" == "true" ]]; then
+          if [[ "${RELEASE_EXISTS}" == "false" || "${INPUT_FORCE_RELEASE}" == "true" || "${GITHUB_EVENT_NAME}" == "push" ]]; then
             SHOULD_RELEASE="true"
           else
             SHOULD_RELEASE="false"
@@ -350,7 +350,7 @@ jobs:
           ### 本仓库定制修改
           - 恢复 **参数设置 -> Core:基础设置 -> 默认跳过证书验证 (\`allowInsecure\`)** 全局开关（适配 \`sing-box\` 内核）
           - 恢复单节点编辑窗口中 **跳过证书验证 (\`allowInsecure\`)** 的三态选项（\`true\` / \`false\` / 留空跟随全局设置）
-          - 增强 \`Trojan\` 与恢复 \`VLESS\` 分享链接/订阅导入导出的 \`allowInsecure\` / \`insecure\` / \`allow_insecure\`（兼容 \`1\` 与 \`true\`）解析
+          - 全面恢复并增强 \`Trojan\`、\`VLESS\`、\`VMess\`（含 Base64 JSON 与标准 URI 格式）、\`Hysteria2\`、\`TUIC\`、\`AnyTLS\` 分享链接/订阅导入导出的 \`allowInsecure\` / \`insecure\` / \`allow_insecure\`（兼容 \`1\` 与 \`true\`）解析
           - 应用内 **检查更新** 已指向本仓库 \`${GITHUB_REPOSITORY}\`，并移除主界面推广按钮与推广链接
           EOF
 

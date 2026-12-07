@@ -2,7 +2,19 @@ namespace ServiceLib.Handler.Fmt;
 
 public class BaseFmt
 {
+    private static readonly string[] _insecureImportKeys = ["allowInsecure", "insecure", "allow_insecure"];
+
     private static string UrlEncodeSafe(string? value) => Utils.UrlEncode(value ?? string.Empty);
+
+    protected static bool IsInsecureValue(string? value)
+    {
+        return value == "1" || string.Equals(value, Global.StringTrue, StringComparison.OrdinalIgnoreCase);
+    }
+
+    protected static bool HasInsecureQueryFlag(NameValueCollection query)
+    {
+        return _insecureImportKeys.Any(k => IsInsecureValue(GetQueryValue(query, k)));
+    }
 
     protected static string GetIpv6(string address)
     {

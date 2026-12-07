@@ -3,7 +3,6 @@ namespace ServiceLib.Handler.Fmt;
 public class TrojanFmt : BaseFmt
 {
     private static readonly List<string> _insecureExportKeys = new() { "allowInsecure", "insecure" };
-    private static readonly string[] _insecureImportKeys = ["allowInsecure", "insecure", "allow_insecure"];
 
     public static ProfileItem? Resolve(string str, out string msg)
     {
@@ -26,7 +25,7 @@ public class TrojanFmt : BaseFmt
         item.Password = Utils.UrlDecode(url.UserInfo);
 
         var query = Utils.ParseQueryString(url.Query);
-        if (_insecureImportKeys.Any(q => GetQueryValue(query, q) is var v && (v == "1" || string.Equals(v, Global.StringTrue, StringComparison.OrdinalIgnoreCase))))
+        if (HasInsecureQueryFlag(query))
         {
             item.AllowInsecure = Global.StringTrue;
         }

@@ -2,8 +2,6 @@ namespace ServiceLib.Handler.Fmt;
 
 public class VLESSFmt : BaseFmt
 {
-    private static readonly string[] _insecureImportKeys = ["allowInsecure", "insecure", "allow_insecure"];
-
     public static ProfileItem? Resolve(string str, out string msg)
     {
         msg = ResUI.ConfigurationFormatIncorrect;
@@ -31,7 +29,7 @@ public class VLESSFmt : BaseFmt
             Flow = GetQueryValue(query, "flow")
         });
         item.StreamSecurity = GetQueryValue(query, "security");
-        if (_insecureImportKeys.Any(q => GetQueryValue(query, q) is var v && (v == "1" || string.Equals(v, Global.StringTrue, StringComparison.OrdinalIgnoreCase))))
+        if (HasInsecureQueryFlag(query))
         {
             item.AllowInsecure = Global.StringTrue;
         }

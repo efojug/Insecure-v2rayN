@@ -30,7 +30,7 @@ public class TuicFmt : BaseFmt
 
         var query = Utils.ParseQueryString(url.Query);
         ResolveUriQuery(query, ref item);
-        if (GetQueryValue(query, "allow_insecure") == "1")
+        if (HasInsecureQueryFlag(query))
         {
             item.AllowInsecure = Global.StringTrue;
         }
