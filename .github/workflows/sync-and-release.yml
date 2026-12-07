@@ -1,4 +1,4 @@
-name: Sync Upstream & Auto Release
+name: Sync Upstream & Auto Release (amd64)
 
 on:
   schedule:
@@ -43,22 +43,20 @@ jobs:
       release_version: ${{ steps.check-release.outputs.release_version }}
       is_prerelease: ${{ steps.check-release.outputs.is_prerelease }}
     steps:
-      - name: Disable upstream multi-arch workflows & cancel active runs
+      - name: Disable upstream multi-arch workflows & cancel unrelated runs
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          echo "Disabling inherited upstream workflows so only Windows/Linux amd64 sync-and-release runs..."
           WF_IDS=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows?per_page=100" \
             --jq '.workflows[] | select(.path != ".github/workflows/sync-and-release.yml" and .state == "active") | .id' || true)
           for wf_id in ${WF_IDS}; do
-            echo "Disabling workflow ID ${wf_id}..."
+            echo "Disabling upstream workflow ID ${wf_id}..."
             gh api -X PUT "/repos/${GITHUB_REPOSITORY}/actions/workflows/${wf_id}/disable" || true
           done
 
-          echo "Cancelling any queued or in-progress runs from other workflows..."
           RUN_IDS=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs?per_page=50" \
             --jq ".workflow_runs[] | select(.id != ${GITHUB_RUN_ID} and .status != \"completed\") | .id" || true)
           for run_id in ${RUN_IDS}; do
@@ -78,11 +76,9 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Rebase onto upstream/master
+      - name: Rebase onto upstream/master & run tests
         id: git-sync
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -101,15 +97,7 @@ jobs:
             if ! git rebase upstream/master; then
               CONFLICT_FILES=$(git diff --name-only --diff-filter=U || true)
               git rebase --abort || true
-              echo "::error::Rebase conflict with upstream/master: ${CONFLICT_FILES}"
-
-              EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "[Auto-Sync] 上游同步冲突" --json number --jq '.[0].number // empty' || true)
-              BODY=$(printf "自动同步上游 \`2dust/v2rayN\` (\`%s\`) 时发生冲突，已自动中止推送以保护当前 \`master\` 分支。\n\n冲突文件：\n\`\`\`\n%s\n\`\`\`\n\n工作流记录：%s/%s/actions/runs/%s" "$(git rev-parse --short upstream/master)" "${CONFLICT_FILES}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}")
-              if [[ -z "${EXISTING}" ]]; then
-                gh issue create --repo "${GITHUB_REPOSITORY}" --title "[Auto-Sync] 上游同步冲突待处理" --body "${BODY}" || true
-              else
-                gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}" || true
-              fi
+              echo "::error::Rebase conflict with upstream/master in: ${CONFLICT_FILES}"
               exit 1
             fi
 
@@ -157,20 +145,25 @@ jobs:
 
           RELEASE_VERSION="${TARGET_TAG#v}"
 
-          if gh release view "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            RELEASE_EXISTS="true"
+          # 检查当前标签的 Release 是否存在且已包含完整的 deb / rpm / exe / zip (amd64) 安装包
+          ASSETS=$(gh release view "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          if echo "${ASSETS}" | grep -qx "v2rayN-linux-64.deb" && \
+             echo "${ASSETS}" | grep -qx "v2rayN-windows-64.exe" && \
+             echo "${ASSETS}" | grep -qx "v2rayN-windows-64.zip" && \
+             echo "${ASSETS}" | grep -qx "v2rayN-linux-64.zip"; then
+            RELEASE_COMPLETE="true"
           else
-            RELEASE_EXISTS="false"
+            RELEASE_COMPLETE="false"
           fi
 
-          if [[ "${RELEASE_EXISTS}" == "false" || "${INPUT_FORCE_RELEASE}" == "true" ]]; then
+          if [[ "${RELEASE_COMPLETE}" == "false" || "${INPUT_FORCE_RELEASE}" == "true" ]]; then
             SHOULD_RELEASE="true"
           else
             SHOULD_RELEASE="false"
           fi
 
           echo "Props version: ${PROPS_VERSION}, Upstream tag: ${UPSTREAM_TAG} (prerelease=${UPSTREAM_PRE})"
-          echo "Target tag: ${TARGET_TAG}, Exists on fork: ${RELEASE_EXISTS}, Should release: ${SHOULD_RELEASE}"
+          echo "Target tag: ${TARGET_TAG}, Complete on fork: ${RELEASE_COMPLETE}, Should release: ${SHOULD_RELEASE}"
 
           {
             echo "should_release=${SHOULD_RELEASE}"
@@ -179,8 +172,8 @@ jobs:
             echo "is_prerelease=${IS_PRERELEASE}"
           } >> "$GITHUB_OUTPUT"
 
-  build-windows-x64:
-    name: Build Windows x64 (with cores)
+  build-windows-zip-x64:
+    name: Build Windows x64 ZIP (WPF & Desktop)
     needs: sync
     if: needs.sync.outputs.should_release == 'true'
     runs-on: windows-latest
@@ -208,48 +201,113 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Publish Windows x64 WPF & AmazTool
-        shell: bash
+      - name: Publish & Package Windows x64 WPF and Desktop ZIPs
+        shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.sync.outputs.release_version }}
         run: |
-          set -euo pipefail
-          OUT_DIR="${GITHUB_WORKSPACE}/v2rayN-windows-64"
-          mkdir -p "${OUT_DIR}"
-
-          dotnet publish ./v2rayN/AmazTool/AmazTool.csproj \
-            -c Release -r win-x64 \
-            -p:SelfContained=true -p:PublishTrimmed=true -p:EnableWindowsTargeting=true -p:IsAot=false \
-            -p:Version="${RELEASE_VERSION}" \
-            -o "${OUT_DIR}"
-
-          dotnet publish ./v2rayN/v2rayN.Windows/v2rayN.Windows.csproj \
-            -c Release -r win-x64 \
-            -p:SelfContained=true -p:EnableWindowsTargeting=true \
-            -p:Version="${RELEASE_VERSION}" \
-            -o "${OUT_DIR}"
-
-          find "${OUT_DIR}" -type f \( -name '*.pdb' -o -name '*.debug' -o -name '*.dbg' -o -name '*.sym' \) -delete
-
-      - name: Bundle v2rayN-core-bin & package zip
-        shell: pwsh
-        run: |
           $ErrorActionPreference = 'Stop'
-          curl.exe -fL --retry 3 -o v2rayN-windows-64.zip "https://github.com/2dust/v2rayN-core-bin/raw/refs/heads/master/v2rayN-windows-64.zip"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download v2rayN-core-bin" }
           $sevenZip = if (Get-Command 7z -ErrorAction SilentlyContinue) { '7z' } else { 'C:\Program Files\7-Zip\7z.exe' }
-          & $sevenZip a -tZip v2rayN-windows-64.zip v2rayN-windows-64 -mx1
-          if ($LASTEXITCODE -ne 0) { throw "7z packaging failed" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
 
-      - name: Upload Windows x64 package
+          curl.exe -fL --retry 3 -o core-win64.zip "https://github.com/2dust/v2rayN-core-bin/raw/refs/heads/master/v2rayN-windows-64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download v2rayN-core-bin" }
+
+          foreach ($flavor in @(
+            @{ Suffix = ''; Proj = './v2rayN/v2rayN.Windows/v2rayN.Windows.csproj' },
+            @{ Suffix = '-desktop'; Proj = './v2rayN/v2rayN.Desktop/v2rayN.Desktop.csproj' }
+          )) {
+            $workDir = Join-Path $PWD ("work" + $flavor.Suffix)
+            $pkgDir = Join-Path $workDir "v2rayN-windows-64"
+            New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+
+            dotnet publish ./v2rayN/AmazTool/AmazTool.csproj -c Release -r win-x64 `
+              -p:SelfContained=true -p:PublishTrimmed=true -p:EnableWindowsTargeting=true -p:IsAot=false `
+              -p:Version="$env:RELEASE_VERSION" -o $pkgDir
+            if ($LASTEXITCODE -ne 0) { throw "AmazTool publish failed" }
+
+            dotnet publish $flavor.Proj -c Release -r win-x64 `
+              -p:SelfContained=true -p:EnableWindowsTargeting=true -p:IsAot=false `
+              -p:Version="$env:RELEASE_VERSION" -o $pkgDir
+            if ($LASTEXITCODE -ne 0) { throw "v2rayN publish failed for $($flavor.Proj)" }
+
+            Get-ChildItem -LiteralPath $pkgDir -Recurse -Include *.pdb,*.debug,*.dbg,*.sym -File | Remove-Item -Force
+
+            $outZip = Join-Path $PWD ("dist/v2rayN-windows-64$($flavor.Suffix).zip")
+            Copy-Item -LiteralPath core-win64.zip -Destination $outZip -Force
+            Push-Location $workDir
+            try {
+              & $sevenZip a -tZip $outZip v2rayN-windows-64 -mx1
+              if ($LASTEXITCODE -ne 0) { throw "7z packaging failed" }
+            } finally {
+              Pop-Location
+            }
+          }
+
+      - name: Upload Windows x64 ZIP packages
         uses: actions/upload-artifact@v7
         with:
-          name: pkg-windows-x64
-          path: v2rayN-windows-64.zip
+          name: pkg-windows-zip-x64
+          path: dist/v2rayN-windows-64*.zip
           if-no-files-found: error
 
-  build-linux-x64:
-    name: Build Linux x64 (with cores)
+  build-windows-exe-x64:
+    name: Build Windows x64 EXE Installers
+    needs: sync
+    if: needs.sync.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout synced commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.synced_sha }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Purge preinstalled SDKs
+        shell: pwsh
+        run: |
+          dotnet --list-sdks | ForEach-Object {
+            if ($_ -match '^\S+\s+\[(.+)\]$') {
+              $d = Join-Path $Matches[1] $_.Split()[0]
+              Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Package Windows x64 EXE installers (WPF & Desktop)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.sync.outputs.release_version }}
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+          DOTNET_NOLOGO: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $options = @{
+            Arch = 'x64'
+            Flavor = 'all'
+          }
+          if ($env:RELEASE_VERSION -match '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            $options.Version = $env:RELEASE_VERSION
+          }
+          & (Join-Path $env:GITHUB_WORKSPACE 'scripts/package-windows.ps1') @options
+          if (-not $?) { throw 'Windows x64 EXE installer packaging failed.' }
+
+      - name: Upload Windows x64 EXE installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-windows-exe-x64
+          path: dist/v2rayN-windows-64*.exe
+          if-no-files-found: error
+
+  build-linux-zip-x64:
+    name: Build Linux x64 ZIP
     needs: sync
     if: needs.sync.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
@@ -310,16 +368,139 @@ jobs:
             "https://github.com/2dust/v2rayN-core-bin/raw/refs/heads/master/v2rayN-linux-64.zip"
           7z a -tZip v2rayN-linux-64.zip v2rayN-linux-64 -mx1
 
-      - name: Upload Linux x64 package
+      - name: Upload Linux x64 ZIP package
         uses: actions/upload-artifact@v7
         with:
-          name: pkg-linux-x64
+          name: pkg-linux-zip-x64
           path: v2rayN-linux-64.zip
           if-no-files-found: error
 
+  build-linux-deb-x64:
+    name: Build Linux x64 DEB
+    needs: sync
+    if: needs.sync.outputs.should_release == 'true'
+    runs-on: ubuntu-26.04
+    container: debian:13
+    env:
+      RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+    steps:
+      - name: Prepare Debian build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y sudo git rsync findutils tar gzip unzip which curl jq wget file \
+            ca-certificates desktop-file-utils xdg-utils fakeroot dpkg-dev \
+            libc6 libgcc-s1 libstdc++6 zlib1g libicu-dev libssl-dev
+
+      - name: Checkout synced commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.synced_sha }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Package DEB (x64 only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            tag -a -f "${RELEASE_TAG}" -m "${RELEASE_TAG}" HEAD
+          chmod 755 scripts/package-debian.sh
+          ./scripts/package-debian.sh --buildfrom 3 --arch x64
+
+          mkdir -p "$GITHUB_WORKSPACE/dist/deb"
+          rsync -av "$HOME/debbuild/" "$GITHUB_WORKSPACE/dist/deb/"
+          find "$GITHUB_WORKSPACE/dist/deb" -name "v2rayn_*_amd64.deb" \
+            -exec mv {} "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb" \;
+          ls -lh "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb"
+
+      - name: Upload Linux x64 DEB package
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-linux-deb-x64
+          path: dist/deb/v2rayN-linux-64.deb
+          if-no-files-found: error
+
+  build-linux-rpm-x64:
+    name: Build Linux x64 RPM
+    needs: sync
+    if: needs.sync.outputs.should_release == 'true'
+    runs-on: ubuntu-26.04
+    container: registry.access.redhat.com/ubi10/ubi
+    env:
+      RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+    steps:
+      - name: Prepare Red Hat build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          EL_MAJOR="${VERSION_ID%%.*}"
+          dnf -y makecache || true
+          command -v curl >/dev/null || dnf -y install curl ca-certificates
+          ARCH="$(uname -m)"
+
+          install_epel_from_dir() {
+            local base="$1" rpm
+            rpm="$({ curl -fsSL "$base/Packages/" 2>/dev/null; curl -fsSL "$base/Packages/e/" 2>/dev/null | sed 's|href="|href="e/|'; } |
+              sed -n 's/.*href="\([^"]*epel-release-[^"]*\.noarch\.rpm\)".*/\1/p' | sort -V | tail -n1)" || true
+            [[ -n "$rpm" ]] || return 1
+            dnf -y install "$base/Packages/$rpm"
+          }
+
+          FEDORA="https://dl.fedoraproject.org/pub/epel/epel-release-latest-${EL_MAJOR}.noarch.rpm"
+          ROCKY="https://dl.rockylinux.org/pub/rocky/${EL_MAJOR}/extras/${ARCH}/os"
+          ALMA="https://repo.almalinux.org/almalinux/${EL_MAJOR}/extras/${ARCH}/os"
+
+          curl -fsSLI "$FEDORA" >/dev/null && dnf -y install "$FEDORA" ||
+            install_epel_from_dir "$ROCKY" ||
+            install_epel_from_dir "$ALMA" ||
+            { echo "EPEL bootstrap failed"; exit 1; }
+
+          dnf -y install sudo git rpm-build rpmdevtools dnf-plugins-core rsync findutils tar gzip unzip which
+
+      - name: Checkout synced commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.synced_sha }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Package RPM (x64 only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            tag -a -f "${RELEASE_TAG}" -m "${RELEASE_TAG}" HEAD
+          chmod 755 scripts/package-rhel.sh
+          ./scripts/package-rhel.sh --buildfrom 3 --arch x64
+
+          mkdir -p "$GITHUB_WORKSPACE/dist/rpm"
+          rsync -av "$HOME/rpmbuild/RPMS/" "$GITHUB_WORKSPACE/dist/rpm/"
+          find "$GITHUB_WORKSPACE/dist/rpm" -name "v2rayN-*-1*.x86_64.rpm" \
+            -exec mv {} "$GITHUB_WORKSPACE/dist/rpm/v2rayN-linux-rhel-64.rpm" \;
+          ls -lh "$GITHUB_WORKSPACE/dist/rpm/v2rayN-linux-rhel-64.rpm"
+
+      - name: Upload Linux x64 RPM package
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-linux-rpm-x64
+          path: dist/rpm/v2rayN-linux-rhel-64.rpm
+          if-no-files-found: error
+
   publish-release:
-    name: Publish GitHub Release
-    needs: [sync, build-windows-x64, build-linux-x64]
+    name: Publish GitHub Release (amd64)
+    needs:
+      - sync
+      - build-windows-zip-x64
+      - build-windows-exe-x64
+      - build-linux-zip-x64
+      - build-linux-deb-x64
+      - build-linux-rpm-x64
     if: needs.sync.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -330,24 +511,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
-      - name: Download Windows x64 package
+      - name: Download all amd64 artifacts
         uses: actions/download-artifact@v8
         with:
-          name: pkg-windows-x64
+          pattern: pkg-*
           path: release-assets
-
-      - name: Download Linux x64 package
-        uses: actions/download-artifact@v8
-        with:
-          name: pkg-linux-x64
-          path: release-assets
+          merge-multiple: true
 
       - name: Generate SHA256 checksums
         shell: bash
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum *.zip > SHA256SUMS.txt
+          ls -lh
+          sha256sum v2rayN-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update Git Tag & GitHub Release
@@ -368,7 +545,11 @@ jobs:
 
           NOTES_FILE=$(mktemp)
           cat <<EOF > "${NOTES_FILE}"
-          基于上游 [2dust/v2rayN ${RELEASE_TAG}](https://github.com/2dust/v2rayN/releases/tag/${RELEASE_TAG}) 自动同步编译（Commit: \`${SYNCED_SHA:0:8}\`）。
+          基于上游 [2dust/v2rayN ${RELEASE_TAG}](https://github.com/2dust/v2rayN/releases/tag/${RELEASE_TAG}) 自动同步编译（Commit: \`${SYNCED_SHA:0:8}\`，仅打包 Windows & Linux **amd64**）。
+
+          ### 安装包说明（amd64 / x64）
+          - **Windows**: \`v2rayN-windows-64.exe\` / \`v2rayN-windows-64.zip\`（WPF 版），\`v2rayN-windows-64-desktop.exe\` / \`v2rayN-windows-64-desktop.zip\`（Avalonia 版）
+          - **Linux**: \`v2rayN-linux-64.deb\`（Debian/Ubuntu）、\`v2rayN-linux-rhel-64.rpm\`（Fedora/RHEL/Rocky）、\`v2rayN-linux-64.zip\`（便携版 & 应用内更新包）
 
           ### 本仓库定制修改
           - 恢复 **参数设置 -> Core:基础设置 -> 默认跳过证书验证 (\`allowInsecure\`)** 全局开关（适配 \`sing-box\` 内核）
@@ -392,4 +573,53 @@ jobs:
               --title "${RELEASE_TAG}" \
               --notes-file "${NOTES_FILE}" \
               "${EXTRA_ARGS[@]}"
+          fi
+
+  notify-on-failure:
+    name: Notify owner on sync or build failure
+    needs:
+      - sync
+      - build-windows-zip-x64
+      - build-windows-exe-x64
+      - build-linux-zip-x64
+      - build-linux-deb-x64
+      - build-linux-rpm-x64
+      - publish-release
+    if: always() && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open or update failure notification Issue (@mention + assignee)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+
+          FAILED_JOBS=$(echo "${NEEDS_JSON}" | jq -r 'to_entries[] | select(.value.result == "failure") | "- `" + .key + "`"')
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          BODY=$(cat <<EOF
+          @${OWNER} 自动同步上游 \`2dust/v2rayN\` 或编译打包失败，已自动中止覆盖以保护当前可用版本与已发布的 Releases。
+
+          ### 失败阶段
+          ${FAILED_JOBS}
+
+          ### 查看详细报错日志
+          ${RUN_URL}
+          EOF
+          )
+
+          EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "[Auto-Sync] 自动同步或构建失败" --json number --jq '.[0].number // empty' || true)
+          if [[ -z "${EXISTING}" ]]; then
+            gh issue create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "[Auto-Sync] 自动同步或构建失败待处理" \
+              --assignee "${OWNER}" \
+              --body "${BODY}"
+          else
+            gh issue comment "${EXISTING}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --body "${BODY}"
           fi
