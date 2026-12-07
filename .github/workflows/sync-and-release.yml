@@ -408,6 +408,9 @@ jobs:
           git config --global --add safe.directory '*'
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             tag -a -f "${RELEASE_TAG}" -m "${RELEASE_TAG}" HEAD
+          # x64 仅需官方 nuget.org 源，跳过上游脚本中针对 ppc64le/riscv64/loong64 的第三方 nupkg 下载与 arm64 交叉库
+          sed -i 's/download_nuget_packages || die.*/NUGET_CACHE_DIR="$(mktemp -d)"/' scripts/package-debian.sh
+          sed -i 's/x86_64)  foreign_arch="arm64" ;;/x86_64)  foreign_arch="" ;;/' scripts/package-debian.sh
           chmod 755 scripts/package-debian.sh
           ./scripts/package-debian.sh --buildfrom 3 --arch x64
 
@@ -476,6 +479,8 @@ jobs:
           git config --global --add safe.directory '*'
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             tag -a -f "${RELEASE_TAG}" -m "${RELEASE_TAG}" HEAD
+          # x64 仅需官方 nuget.org 源，跳过上游脚本中针对 ppc64le/riscv64/loong64 的第三方 nupkg 下载
+          sed -i 's/download_nuget_packages || die.*/NUGET_CACHE_DIR="$(mktemp -d)"/' scripts/package-rhel.sh
           chmod 755 scripts/package-rhel.sh
           ./scripts/package-rhel.sh --buildfrom 3 --arch x64
 
@@ -611,15 +616,17 @@ jobs:
           EOF
           )
 
-          EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "[Auto-Sync] 自动同步或构建失败" --json number --jq '.[0].number // empty' || true)
+          EXISTING=$(gh api "/repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=30" \
+            --jq '.[] | select(.title == "[Auto-Sync] 自动同步或构建失败待处理") | .number' | head -n1 || true)
           if [[ -z "${EXISTING}" ]]; then
-            gh issue create \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "[Auto-Sync] 自动同步或构建失败待处理" \
-              --assignee "${OWNER}" \
-              --body "${BODY}"
+            gh api -X POST "/repos/${GITHUB_REPOSITORY}/issues" \
+              -f title="[Auto-Sync] 自动同步或构建失败待处理" \
+              -f body="${BODY}" \
+              -f "assignees[]=${OWNER}" || \
+            gh api -X POST "/repos/${GITHUB_REPOSITORY}/issues" \
+              -f title="[Auto-Sync] 自动同步或构建失败待处理" \
+              -f body="${BODY}"
           else
-            gh issue comment "${EXISTING}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --body "${BODY}"
+            gh api -X POST "/repos/${GITHUB_REPOSITORY}/issues/${EXISTING}/comments" \
+              -f body="${BODY}"
           fi
