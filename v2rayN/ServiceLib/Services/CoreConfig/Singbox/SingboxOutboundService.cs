@@ -459,7 +459,7 @@ public partial class CoreConfigSingboxService
             {
                 enabled = true,
                 server_name = serverName,
-                insecure = _node.GetAllowInsecure(),
+                insecure = _node.GetAllowInsecure(_config.CoreBasicItem.DefAllowInsecure),
                 alpn = _node.GetAlpn(),
             };
             if (_config.CoreBasicItem.EnableFragment == true)

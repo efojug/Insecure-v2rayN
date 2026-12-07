@@ -2,7 +2,8 @@ namespace ServiceLib.Handler.Fmt;
 
 public class TrojanFmt : BaseFmt
 {
-    private static readonly List<string> _insecureQueryKeys = new() { "allowInsecure", "insecure" };
+    private static readonly List<string> _insecureExportKeys = new() { "allowInsecure", "insecure" };
+    private static readonly string[] _insecureImportKeys = ["allowInsecure", "insecure", "allow_insecure"];
 
     public static ProfileItem? Resolve(string str, out string msg)
     {
@@ -25,7 +26,7 @@ public class TrojanFmt : BaseFmt
         item.Password = Utils.UrlDecode(url.UserInfo);
 
         var query = Utils.ParseQueryString(url.Query);
-        if (_insecureQueryKeys.Any(q => GetQueryValue(query, q) == "1"))
+        if (_insecureImportKeys.Any(q => GetQueryValue(query, q) is var v && (v == "1" || string.Equals(v, Global.StringTrue, StringComparison.OrdinalIgnoreCase))))
         {
             item.AllowInsecure = Global.StringTrue;
         }
@@ -48,7 +49,7 @@ public class TrojanFmt : BaseFmt
         var dicQuery = new Dictionary<string, string>();
         if (item.GetAllowInsecure())
         {
-            _insecureQueryKeys.ForEach(q => dicQuery.Add(q, "1"));
+            _insecureExportKeys.ForEach(q => dicQuery.Add(q, "1"));
         }
         ToUriQuery(item, null, ref dicQuery);
 

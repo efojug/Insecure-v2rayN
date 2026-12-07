@@ -11,7 +11,7 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
     public partial string? CoreType { get; set; }
 
     [Reactive]
-    public partial bool AllowInsecure { get; set; }
+    public partial string AllowInsecure { get; set; }
 
     [Reactive]
     public partial bool MuxEnabled { get; set; }
@@ -375,7 +375,7 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
             SelectedSource = JsonUtils.DeepCopy(profileItem);
         }
         CoreType = SelectedSource?.CoreType?.ToString();
-        AllowInsecure = SelectedSource?.GetAllowInsecure() == true;
+        AllowInsecure = SelectedSource?.AllowInsecure ?? string.Empty;
         MuxEnabled = SelectedSource?.MuxEnabled == true;
         Network = SelectedSource?.Network ?? Global.DefaultNetwork;
         Cert = SelectedSource?.Cert ?? string.Empty;
@@ -525,7 +525,7 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
             return;
         }
         SelectedSource.CoreType = CoreType.IsNullOrEmpty() ? null : Enum.Parse<ECoreType>(CoreType);
-        SelectedSource.AllowInsecure = AllowInsecure ? Global.StringTrue : Global.StringFalse;
+        SelectedSource.AllowInsecure = AllowInsecure ?? string.Empty;
         SelectedSource.MuxEnabled = MuxEnabled;
         SelectedSource.Cert = Cert.IsNullOrEmpty() ? string.Empty : Cert;
         SelectedSource.CertSha = CertSha.IsNullOrEmpty() ? string.Empty : CertSha;

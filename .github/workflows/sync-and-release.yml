@@ -1,0 +1,372 @@
+name: Sync Upstream & Auto Release
+
+on:
+  schedule:
+    # 每 6 小时自动检测上游 2dust/v2rayN 代码提交与新版本发布
+    - cron: '25 */6 * * *'
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/sync-and-release.yml'
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: '强制编译并发布/覆盖当前版本的 Release 安装包'
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: '指定发布的版本标签（留空则自动跟随上游最新 Release）'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  issues: write
+  actions: read
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream 2dust/v2rayN
+    runs-on: ubuntu-latest
+    outputs:
+      synced_sha: ${{ steps.git-sync.outputs.synced_sha }}
+      rebased: ${{ steps.git-sync.outputs.rebased }}
+      should_release: ${{ steps.check-release.outputs.should_release }}
+      release_tag: ${{ steps.check-release.outputs.release_tag }}
+      release_version: ${{ steps.check-release.outputs.release_version }}
+      is_prerelease: ${{ steps.check-release.outputs.is_prerelease }}
+    steps:
+      - name: Checkout fork master
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Rebase onto upstream/master
+        id: git-sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/2dust/v2rayN.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/2dust/v2rayN.git
+          git fetch upstream master --no-tags
+
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Already up to date with upstream/master."
+            echo "rebased=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New commits found in upstream/master. Rebasing custom patches..."
+            if ! git rebase upstream/master; then
+              CONFLICT_FILES=$(git diff --name-only --diff-filter=U || true)
+              git rebase --abort || true
+              echo "::error::Rebase conflict with upstream/master: ${CONFLICT_FILES}"
+
+              EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "[Auto-Sync] 上游同步冲突" --json number --jq '.[0].number // empty' || true)
+              BODY=$(printf "自动同步上游 \`2dust/v2rayN\` (\`%s\`) 时发生冲突，已自动中止推送以保护当前 \`master\` 分支。\n\n冲突文件：\n\`\`\`\n%s\n\`\`\`\n\n工作流记录：%s/%s/actions/runs/%s" "$(git rev-parse --short upstream/master)" "${CONFLICT_FILES}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}")
+              if [[ -z "${EXISTING}" ]]; then
+                gh issue create --repo "${GITHUB_REPOSITORY}" --title "[Auto-Sync] 上游同步冲突待处理" --body "${BODY}" || true
+              else
+                gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}" || true
+              fi
+              exit 1
+            fi
+
+            echo "Running ServiceLib.Tests to verify rebased code..."
+            dotnet test --project ./v2rayN/ServiceLib.Tests -c Release
+
+            echo "Pushing rebased master branch..."
+            git push --force-with-lease origin HEAD:master
+            echo "rebased=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          SYNCED_SHA=$(git rev-parse HEAD)
+          echo "synced_sha=${SYNCED_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Check upstream release version
+        id: check-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_FORCE_RELEASE: ${{ inputs.force_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          PROPS_VERSION=$(sed -n 's/.*<Version>\(.*\)<\/Version>.*/\1/p' v2rayN/Directory.Build.props | head -n1 | tr -d '[:space:]')
+          UPSTREAM_JSON=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/2dust/v2rayN/releases?per_page=5" || echo "[]")
+
+          UPSTREAM_TAG=$(echo "${UPSTREAM_JSON}" | jq -r '[.[] | select(.draft == false)][0].tag_name // empty')
+          UPSTREAM_PRE=$(echo "${UPSTREAM_JSON}" | jq -r '[.[] | select(.draft == false)][0].prerelease // false')
+
+          if [[ -n "${INPUT_RELEASE_TAG}" ]]; then
+            TARGET_TAG="${INPUT_RELEASE_TAG}"
+            MATCHED_PRE=$(echo "${UPSTREAM_JSON}" | jq -r --arg tag "${TARGET_TAG}" '[.[] | select(.tag_name == $tag)][0].prerelease // empty')
+            IS_PRERELEASE="${MATCHED_PRE:-false}"
+          elif [[ -n "${UPSTREAM_TAG}" ]]; then
+            TARGET_TAG="${UPSTREAM_TAG}"
+            IS_PRERELEASE="${UPSTREAM_PRE}"
+          else
+            TARGET_TAG="${PROPS_VERSION}"
+            IS_PRERELEASE="false"
+          fi
+
+          RELEASE_VERSION="${TARGET_TAG#v}"
+
+          if gh release view "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          else
+            RELEASE_EXISTS="false"
+          fi
+
+          if [[ "${RELEASE_EXISTS}" == "false" || "${INPUT_FORCE_RELEASE}" == "true" ]]; then
+            SHOULD_RELEASE="true"
+          else
+            SHOULD_RELEASE="false"
+          fi
+
+          echo "Props version: ${PROPS_VERSION}, Upstream tag: ${UPSTREAM_TAG} (prerelease=${UPSTREAM_PRE})"
+          echo "Target tag: ${TARGET_TAG}, Exists on fork: ${RELEASE_EXISTS}, Should release: ${SHOULD_RELEASE}"
+
+          {
+            echo "should_release=${SHOULD_RELEASE}"
+            echo "release_tag=${TARGET_TAG}"
+            echo "release_version=${RELEASE_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows-x64:
+    name: Build Windows x64 (with cores)
+    needs: sync
+    if: needs.sync.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout synced commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.synced_sha }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Purge preinstalled SDKs
+        shell: pwsh
+        run: |
+          dotnet --list-sdks | ForEach-Object {
+            if ($_ -match '^\S+\s+\[(.+)\]$') {
+              $d = Join-Path $Matches[1] $_.Split()[0]
+              Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish Windows x64 WPF & AmazTool
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.sync.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/v2rayN-windows-64"
+          mkdir -p "${OUT_DIR}"
+
+          dotnet publish ./v2rayN/AmazTool/AmazTool.csproj \
+            -c Release -r win-x64 \
+            -p:SelfContained=true -p:PublishTrimmed=true -p:EnableWindowsTargeting=true -p:IsAot=false \
+            -p:Version="${RELEASE_VERSION}" \
+            -o "${OUT_DIR}"
+
+          dotnet publish ./v2rayN/v2rayN.Windows/v2rayN.Windows.csproj \
+            -c Release -r win-x64 \
+            -p:SelfContained=true -p:EnableWindowsTargeting=true \
+            -p:Version="${RELEASE_VERSION}" \
+            -o "${OUT_DIR}"
+
+          find "${OUT_DIR}" -type f \( -name '*.pdb' -o -name '*.debug' -o -name '*.dbg' -o -name '*.sym' \) -delete
+
+      - name: Bundle v2rayN-core-bin & package zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -fL --retry 3 -o v2rayN-windows-64.zip "https://github.com/2dust/v2rayN-core-bin/raw/refs/heads/master/v2rayN-windows-64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download v2rayN-core-bin" }
+          $sevenZip = if (Get-Command 7z -ErrorAction SilentlyContinue) { '7z' } else { 'C:\Program Files\7-Zip\7z.exe' }
+          & $sevenZip a -tZip v2rayN-windows-64.zip v2rayN-windows-64 -mx1
+          if ($LASTEXITCODE -ne 0) { throw "7z packaging failed" }
+
+      - name: Upload Windows x64 package
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-windows-x64
+          path: v2rayN-windows-64.zip
+          if-no-files-found: error
+
+  build-linux-x64:
+    name: Build Linux x64 (with cores)
+    needs: sync
+    if: needs.sync.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout synced commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.synced_sha }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Purge preinstalled SDKs
+        shell: pwsh
+        run: |
+          dotnet --list-sdks | ForEach-Object {
+            if ($_ -match '^\S+\s+\[(.+)\]$') {
+              $d = Join-Path $Matches[1] $_.Split()[0]
+              sudo rm -rf "$d"
+            }
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish Linux x64 Desktop & AmazTool
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.sync.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/v2rayN-linux-64"
+          mkdir -p "${OUT_DIR}"
+
+          dotnet publish ./v2rayN/AmazTool/AmazTool.csproj \
+            -c Release -r linux-x64 \
+            -p:SelfContained=true -p:PublishTrimmed=true -p:IsAot=false \
+            -p:Version="${RELEASE_VERSION}" \
+            -o "${OUT_DIR}"
+
+          dotnet publish ./v2rayN/v2rayN.Desktop/v2rayN.Desktop.csproj \
+            -c Release -r linux-x64 \
+            -p:SelfContained=true -p:IsAot=false \
+            -p:Version="${RELEASE_VERSION}" \
+            -o "${OUT_DIR}"
+
+          find "${OUT_DIR}" -type f \( -name '*.pdb' -o -name '*.debug' -o -name '*.dbg' -o -name '*.sym' \) -delete
+          chmod +x "${OUT_DIR}/v2rayN" "${OUT_DIR}/AmazTool" || true
+
+      - name: Bundle v2rayN-core-bin & package zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v 7z >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y 7zip)
+          wget -nv -O v2rayN-linux-64.zip \
+            "https://github.com/2dust/v2rayN-core-bin/raw/refs/heads/master/v2rayN-linux-64.zip"
+          7z a -tZip v2rayN-linux-64.zip v2rayN-linux-64 -mx1
+
+      - name: Upload Linux x64 package
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-linux-x64
+          path: v2rayN-linux-64.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [sync, build-windows-x64, build-linux-x64]
+    if: needs.sync.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout synced commit for tagging
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.synced_sha }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Download Windows x64 package
+        uses: actions/download-artifact@v8
+        with:
+          name: pkg-windows-x64
+          path: release-assets
+
+      - name: Download Linux x64 package
+        uses: actions/download-artifact@v8
+        with:
+          name: pkg-linux-x64
+          path: release-assets
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update Git Tag & GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.sync.outputs.is_prerelease }}
+          SYNCED_SHA: ${{ needs.sync.outputs.synced_sha }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -f "${RELEASE_TAG}" "${SYNCED_SHA}"
+          git push origin "refs/tags/${RELEASE_TAG}" --force
+
+          NOTES_FILE=$(mktemp)
+          cat <<EOF > "${NOTES_FILE}"
+          基于上游 [2dust/v2rayN ${RELEASE_TAG}](https://github.com/2dust/v2rayN/releases/tag/${RELEASE_TAG}) 自动同步编译（Commit: \`${SYNCED_SHA:0:8}\`）。
+
+          ### 本仓库定制修改
+          - 恢复 **参数设置 -> Core:基础设置 -> 默认跳过证书验证 (\`allowInsecure\`)** 全局开关（适配 \`sing-box\` 内核）
+          - 恢复单节点编辑窗口中 **跳过证书验证 (\`allowInsecure\`)** 的三态选项（\`true\` / \`false\` / 留空跟随全局设置）
+          - 增强 \`Trojan\` 与恢复 \`VLESS\` 分享链接/订阅导入导出的 \`allowInsecure\` / \`insecure\` / \`allow_insecure\`（兼容 \`1\` 与 \`true\`）解析
+          - 应用内 **检查更新** 已指向本仓库 \`${GITHUB_REPOSITORY}\`，并移除主界面推广按钮与推广链接
+          EOF
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_FILE}" --prerelease="${IS_PRERELEASE}"
+          else
+            EXTRA_ARGS=()
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            else
+              EXTRA_ARGS+=(--latest)
+            fi
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${RELEASE_TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              "${EXTRA_ARGS[@]}"
+          fi

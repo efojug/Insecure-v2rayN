@@ -18,6 +18,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
     [Reactive] public partial string Pass { get; set; }
     [Reactive] public partial bool LogEnabled { get; set; }
     [Reactive] public partial string Loglevel { get; set; }
+    [Reactive] public partial bool DefAllowInsecure { get; set; }
     [Reactive] public partial string DefFingerprint { get; set; }
     [Reactive] public partial string DefUserAgent { get; set; }
     [Reactive] public partial string SendThrough { get; set; }
@@ -157,6 +158,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         Pass = inbound.Pass;
         LogEnabled = _config.CoreBasicItem.LogEnabled;
         Loglevel = _config.CoreBasicItem.Loglevel;
+        DefAllowInsecure = _config.CoreBasicItem.DefAllowInsecure;
         DefFingerprint = _config.CoreBasicItem.DefFingerprint;
         DefUserAgent = _config.CoreBasicItem.DefUserAgent;
         SendThrough = _config.CoreBasicItem.SendThrough ?? string.Empty;
@@ -344,6 +346,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         }
         _config.CoreBasicItem.LogEnabled = LogEnabled;
         _config.CoreBasicItem.Loglevel = Loglevel;
+        _config.CoreBasicItem.DefAllowInsecure = DefAllowInsecure;
         _config.CoreBasicItem.DefFingerprint = DefFingerprint;
         _config.CoreBasicItem.DefUserAgent = DefUserAgent;
         _config.CoreBasicItem.SendThrough = SendThrough.TrimEx();

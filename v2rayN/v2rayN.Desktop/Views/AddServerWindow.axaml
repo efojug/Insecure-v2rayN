@@ -1425,12 +1425,12 @@
                         Margin="{StaticResource Margin4}"
                         VerticalAlignment="Center"
                         Text="{x:Static resx:ResUI.TbAllowInsecure}" />
-                    <ToggleSwitch
-                        x:Name="togAllowInsecure"
+                    <ComboBox
+                        x:Name="cmbAllowInsecure"
                         Grid.Row="4"
                         Grid.Column="1"
-                        Margin="{StaticResource Margin4}"
-                        HorizontalAlignment="Left" />
+                        Width="200"
+                        Margin="{StaticResource Margin4}" />
 
                     <TextBlock
                         Grid.Row="5"

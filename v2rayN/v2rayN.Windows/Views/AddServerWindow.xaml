@@ -1651,12 +1651,14 @@
                         VerticalAlignment="Center"
                         Style="{StaticResource ToolbarTextBlock}"
                         Text="{x:Static resx:ResUI.TbAllowInsecure}" />
-                    <ToggleButton
-                        x:Name="togAllowInsecure"
+                    <ComboBox
+                        x:Name="cmbAllowInsecure"
                         Grid.Row="4"
                         Grid.Column="1"
+                        Width="200"
                         Margin="{StaticResource Margin4}"
-                        HorizontalAlignment="Left" />
+                        HorizontalAlignment="Left"
+                        Style="{StaticResource DefComboBox}" />
 
                     <TextBlock
                         Grid.Row="5"

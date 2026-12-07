@@ -145,9 +145,13 @@ public class ProfileItem
         TransportExtra = JsonUtils.Serialize(transportExtra, false);
     }
 
-    public bool GetAllowInsecure()
+    public bool GetAllowInsecure(bool? defAllowInsecure = null)
     {
-        return AllowInsecure == Global.StringTrue;
+        if (AllowInsecure.IsNullOrEmpty())
+        {
+            return defAllowInsecure ?? ConfigTextHandler.Config?.CoreBasicItem?.DefAllowInsecure ?? false;
+        }
+        return AllowInsecure == "1" || string.Equals(AllowInsecure, Global.StringTrue, StringComparison.OrdinalIgnoreCase);
     }
 
     #endregion function
@@ -179,7 +183,7 @@ public class ProfileItem
     public string Path { get; set; }
 
     public string StreamSecurity { get; set; }
-    public string AllowInsecure { get; set; }
+    public string AllowInsecure { get; set; } = string.Empty;
     public string Sni { get; set; }
     public string Alpn { get; set; } = string.Empty;
     public string Fingerprint { get; set; }
