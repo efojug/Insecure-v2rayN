@@ -76,7 +76,7 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Rebase onto upstream/master & run tests
+      - name: Sync with upstream/master & run tests
         id: git-sync
         shell: bash
         run: |
@@ -89,23 +89,54 @@ jobs:
             git remote set-url upstream https://github.com/2dust/v2rayN.git
           git fetch upstream master --no-tags
 
-          if git merge-base --is-ancestor upstream/master HEAD; then
-            echo "Already up to date with upstream/master."
+          PRE_SYNC_HEAD=$(git rev-parse HEAD)
+          UPSTREAM_SHA=$(git rev-parse upstream/master)
+          if [[ -f .upstream-sync-sha ]]; then
+            BASE_SHA=$(tr -d '[:space:]' < .upstream-sync-sha)
+            # 若记录的 SHA 不在本地历史中则回退到 merge-base
+            git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || BASE_SHA=$(git merge-base "${PRE_SYNC_HEAD}" upstream/master)
+          else
+            BASE_SHA=$(git merge-base "${PRE_SYNC_HEAD}" upstream/master)
+          fi
+
+          if [[ "${BASE_SHA}" == "${UPSTREAM_SHA}" ]] || git merge-base --is-ancestor upstream/master "${PRE_SYNC_HEAD}"; then
+            echo "Already up to date with upstream/master (${UPSTREAM_SHA:0:8})."
             echo "rebased=false" >> "$GITHUB_OUTPUT"
           else
-            echo "New commits found in upstream/master. Rebasing custom patches..."
-            if ! git rebase upstream/master; then
-              CONFLICT_FILES=$(git diff --name-only --diff-filter=U || true)
-              git rebase --abort || true
-              echo "::error::Rebase conflict with upstream/master in: ${CONFLICT_FILES}"
+            echo "Syncing upstream/master (${BASE_SHA:0:8} -> ${UPSTREAM_SHA:0:8})..."
+
+            # GitHub 内置 GITHUB_TOKEN 禁止推送任何改动 .github/workflows/ 的提交；
+            # 本仓库已禁用上游所有 workflow，因此在三方合并前统一固定 .github/workflows 为本仓库当前版本
+            TMP_IDX=$(mktemp -u)
+            trap 'rm -f "${TMP_IDX}"' EXIT
+
+            GIT_INDEX_FILE="${TMP_IDX}" git read-tree "${BASE_SHA}"
+            GIT_INDEX_FILE="${TMP_IDX}" git rm -rf --cached --ignore-unmatch .github/workflows >/dev/null
+            GIT_INDEX_FILE="${TMP_IDX}" git read-tree --prefix=.github/workflows/ "${PRE_SYNC_HEAD}:.github/workflows"
+            BASE_COMMIT_CLEAN=$(git commit-tree "$(GIT_INDEX_FILE="${TMP_IDX}" git write-tree)" -m "base")
+
+            GIT_INDEX_FILE="${TMP_IDX}" git read-tree upstream/master
+            GIT_INDEX_FILE="${TMP_IDX}" git rm -rf --cached --ignore-unmatch .github/workflows >/dev/null
+            GIT_INDEX_FILE="${TMP_IDX}" git read-tree --prefix=.github/workflows/ "${PRE_SYNC_HEAD}:.github/workflows"
+            UP_COMMIT_CLEAN=$(git commit-tree "$(GIT_INDEX_FILE="${TMP_IDX}" git write-tree)" -p "${BASE_COMMIT_CLEAN}" -m "upstream")
+            rm -f "${TMP_IDX}"
+
+            if ! MERGED_TREE=$(git merge-tree --write-tree --merge-base="${BASE_COMMIT_CLEAN}" "${PRE_SYNC_HEAD}" "${UP_COMMIT_CLEAN}"); then
+              echo "::error::Three-way merge conflict with upstream/master:"
+              echo "${MERGED_TREE}"
               exit 1
             fi
 
-            echo "Running ServiceLib.Tests to verify rebased code..."
+            git read-tree --reset -u "${MERGED_TREE}"
+            printf '%s\n' "${UPSTREAM_SHA}" > .upstream-sync-sha
+            git add .upstream-sync-sha
+            git commit -m "chore(sync): sync upstream 2dust/v2rayN (${UPSTREAM_SHA:0:8})"
+
+            echo "Running ServiceLib.Tests to verify synced code..."
             dotnet test --project ./v2rayN/ServiceLib.Tests -c Release
 
-            echo "Pushing rebased master branch..."
-            git push --force-with-lease origin HEAD:master
+            echo "Pushing synced master branch..."
+            git push origin HEAD:master
             echo "rebased=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -171,6 +202,22 @@ jobs:
             echo "release_version=${RELEASE_VERSION}"
             echo "is_prerelease=${IS_PRERELEASE}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Auto-close previous failure Issue when sync succeeds without needing release
+        if: steps.check-release.outputs.should_release == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNCED_SHA: ${{ steps.git-sync.outputs.synced_sha }}
+        run: |
+          EXISTING=$(gh api "/repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=30" \
+            --jq '.[] | select(.title == "[Auto-Sync] 自动同步或构建失败待处理") | .number' | head -n1 || true)
+          if [[ -n "${EXISTING}" ]]; then
+            gh api -X POST "/repos/${GITHUB_REPOSITORY}/issues/${EXISTING}/comments" \
+              -f body="✅ 自动同步已恢复正常（最新提交：\`${SYNCED_SHA:0:8}\`）。" || true
+            gh api -X PATCH "/repos/${GITHUB_REPOSITORY}/issues/${EXISTING}" \
+              -f state="closed" || true
+          fi
 
   build-windows-zip-x64:
     name: Build Windows x64 ZIP (WPF & Desktop)
@@ -578,6 +625,15 @@ jobs:
               --title "${RELEASE_TAG}" \
               --notes-file "${NOTES_FILE}" \
               "${EXTRA_ARGS[@]}"
+          fi
+
+          EXISTING=$(gh api "/repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=30" \
+            --jq '.[] | select(.title == "[Auto-Sync] 自动同步或构建失败待处理") | .number' | head -n1 || true)
+          if [[ -n "${EXISTING}" ]]; then
+            gh api -X POST "/repos/${GITHUB_REPOSITORY}/issues/${EXISTING}/comments" \
+              -f body="✅ 自动同步与新版本 \`${RELEASE_TAG}\` 发布均已完成（提交：\`${SYNCED_SHA:0:8}\`）。" || true
+            gh api -X PATCH "/repos/${GITHUB_REPOSITORY}/issues/${EXISTING}" \
+              -f state="closed" || true
           fi
 
   notify-on-failure:
