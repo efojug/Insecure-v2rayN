@@ -133,13 +133,32 @@ jobs:
             git commit -m "chore(sync): sync upstream 2dust/v2rayN (${UPSTREAM_SHA:0:8})"
 
             echo "Running ServiceLib.Tests to verify synced code..."
-            dotnet test --project ./v2rayN/ServiceLib.Tests -c Release
+            if ! dotnet test --project ./v2rayN/ServiceLib.Tests -c Release; then
+              echo "::warning::Unit tests failed after merge. Verifying whether upstream/master itself is broken..."
+              git reset --hard "${PRE_SYNC_HEAD}"
+              UPSTREAM_WT=$(mktemp -d)
+              git worktree add --detach "${UPSTREAM_WT}" "${UPSTREAM_SHA}"
+              if ! (cd "${UPSTREAM_WT}" && dotnet test --project ./v2rayN/ServiceLib.Tests -c Release); then
+                git worktree remove --force "${UPSTREAM_WT}" || rm -rf "${UPSTREAM_WT}"
+                echo "::warning::Upstream 2dust/v2rayN (${UPSTREAM_SHA:0:8}) currently fails its own unit tests. Skipping sync without false alarm until upstream fixes master."
+                {
+                  echo "rebased=false"
+                  echo "upstream_broken=true"
+                  echo "synced_sha=${PRE_SYNC_HEAD}"
+                } >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              git worktree remove --force "${UPSTREAM_WT}" || rm -rf "${UPSTREAM_WT}"
+              echo "::error::Upstream unit tests pass on their own, so our custom patches need adaptation!"
+              exit 1
+            fi
 
             echo "Pushing synced master branch..."
             git push origin HEAD:master
             echo "rebased=true" >> "$GITHUB_OUTPUT"
           fi
 
+          echo "upstream_broken=false" >> "$GITHUB_OUTPUT"
           SYNCED_SHA=$(git rev-parse HEAD)
           echo "synced_sha=${SYNCED_SHA}" >> "$GITHUB_OUTPUT"
 
@@ -150,8 +169,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_FORCE_RELEASE: ${{ inputs.force_release }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          UPSTREAM_BROKEN: ${{ steps.git-sync.outputs.upstream_broken }}
         run: |
           set -euo pipefail
+
+          if [[ "${UPSTREAM_BROKEN}" == "true" && "${INPUT_FORCE_RELEASE}" != "true" ]]; then
+            echo "Upstream master tests are temporarily broken; skipping release check."
+            {
+              echo "should_release=false"
+              echo "release_tag="
+              echo "release_version="
+              echo "is_prerelease=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           PROPS_VERSION=$(sed -n 's/.*<Version>\(.*\)<\/Version>.*/\1/p' v2rayN/Directory.Build.props | head -n1 | tr -d '[:space:]')
           UPSTREAM_JSON=$(curl -fsSL \
@@ -204,7 +235,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Auto-close previous failure Issue when sync succeeds without needing release
-        if: steps.check-release.outputs.should_release == 'false'
+        if: steps.check-release.outputs.should_release == 'false' && steps.git-sync.outputs.upstream_broken != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
