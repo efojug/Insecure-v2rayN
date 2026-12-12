@@ -1394,6 +1394,35 @@ public class Utils
         return false;
     }
 
+    public static bool IsLinuxDebManagedInstall()
+    {
+        if (!IsLinux() || !IsPackagedInstall())
+        {
+            return false;
+        }
+        var exePath = GetExePath();
+        var baseDir = (string.IsNullOrEmpty(exePath) ? StartupPath() : Path.GetDirectoryName(exePath) ?? "").Replace('\\', '/');
+        return baseDir.StartsWith("/opt/v2rayN", StringComparison.OrdinalIgnoreCase)
+               && (File.Exists("/usr/bin/dpkg") || File.Exists("/bin/dpkg"));
+    }
+
+    public static bool IsLinuxRpmManagedInstall()
+    {
+        if (!IsLinux() || !IsPackagedInstall() || IsLinuxDebManagedInstall())
+        {
+            return false;
+        }
+        var exePath = GetExePath();
+        var baseDir = (string.IsNullOrEmpty(exePath) ? StartupPath() : Path.GetDirectoryName(exePath) ?? "").Replace('\\', '/');
+        return baseDir.StartsWith("/opt/v2rayN", StringComparison.OrdinalIgnoreCase)
+               && (File.Exists("/usr/bin/rpm") || File.Exists("/bin/rpm"));
+    }
+
+    public static bool IsManagedPackageUpgradeSupported()
+    {
+        return IsLinuxDebManagedInstall() || IsLinuxRpmManagedInstall();
+    }
+
     private static async Task<string?> GetLinuxUserId()
     {
         var arg = new List<string>() { "-c", "id -u" };

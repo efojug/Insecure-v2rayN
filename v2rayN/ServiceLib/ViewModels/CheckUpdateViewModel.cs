@@ -1,3 +1,6 @@
+using CliWrap;
+using CliWrap.Buffered;
+
 namespace ServiceLib.ViewModels;
 
 public partial class CheckUpdateViewModel : MyReactiveObject
@@ -64,7 +67,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
 
     private CheckUpdateModel GetCheckUpdateModel(ECoreType coreType)
     {
-        if (coreType == _v2rayN && Utils.IsPackagedInstall())
+        if (coreType == _v2rayN && !CoreInfoManager.Instance.IsCheckUpdateSupported(_v2rayN))
         {
             return new()
             {
@@ -206,7 +209,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
             }
             else if (item.CoreType == _v2rayN)
             {
-                if (Utils.IsPackagedInstall())
+                if (!CoreInfoManager.Instance.IsCheckUpdateSupported(_v2rayN))
                 {
                     await UpdateView(_v2rayN, ResUI.MsgNotSupport);
                     continue;
@@ -298,7 +301,10 @@ public partial class CheckUpdateViewModel : MyReactiveObject
             if (_lstUpdated.Any(x => x.CoreType == _v2rayN && x.IsFinished == true))
             {
                 await Task.Delay(1000);
-                await UpgradeN();
+                if (await UpgradeN())
+                {
+                    return;
+                }
             }
             await Task.Delay(1000);
             await UpdateFinishedSub(true);
@@ -326,32 +332,199 @@ public partial class CheckUpdateViewModel : MyReactiveObject
         }
     }
 
-    private async Task UpgradeN()
+    private async Task<bool> UpgradeN()
     {
         try
         {
             var fileName = _lstUpdated.FirstOrDefault(x => x.CoreType == _v2rayN)?.FileName;
             if (fileName.IsNullOrEmpty())
             {
-                return;
+                return false;
             }
+
+            if (Utils.IsManagedPackageUpgradeSupported())
+            {
+                return await UpgradeLinuxManagedPackageAsync(Uri.UnescapeDataString(fileName));
+            }
+
             if (!Utils.UpgradeAppExists(out var upgradeFileName))
             {
                 await UpdateView(_v2rayN, ResUI.UpgradeAppNotExistTip);
                 NoticeManager.Instance.SendMessageAndEnqueue(ResUI.UpgradeAppNotExistTip);
                 Logging.SaveLog("UpgradeApp does not exist");
-                return;
+                return false;
             }
 
             var id = ProcUtils.ProcessStart(upgradeFileName, fileName, Utils.StartupPath());
             if (id > 0)
             {
                 await AppManager.Instance.AppExitAsync(true);
+                return true;
             }
         }
         catch (Exception ex)
         {
             await UpdateView(_v2rayN, ex.Message);
+        }
+        return false;
+    }
+
+    private async Task<bool> UpgradeLinuxManagedPackageAsync(string downloadedFile)
+    {
+        if (!File.Exists(downloadedFile))
+        {
+            await UpdateView(_v2rayN, ResUI.FailedReadConfiguration);
+            return false;
+        }
+
+        var isDeb = Utils.IsLinuxDebManagedInstall();
+        var ext = isDeb ? ".deb" : ".rpm";
+        var stagingPkgPath = Path.Combine(Path.GetTempPath(), $"v2rayN-update-{Utils.GetGuid(false)}{ext}");
+
+        try
+        {
+            File.Copy(downloadedFile, stagingPkgPath, true);
+            try { File.Delete(downloadedFile); } catch { }
+
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(
+                    stagingPkgPath,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+
+            await UpdateView(_v2rayN, ResUI.MsgUnpacking);
+
+            var installCmd = isDeb
+                ? "export DEBIAN_FRONTEND=noninteractive; dpkg -i \"$1\" || apt-get install -f -y"
+                : "rpm -Uvh --replacepkgs \"$1\"";
+
+            BufferedCommandResult? installResult = null;
+
+            if (Environment.IsPrivilegedProcess)
+            {
+                installResult = await Cli.Wrap(Global.LinuxBash)
+                    .WithArguments(["-c", installCmd, "_", stagingPkgPath])
+                    .WithValidation(CommandResultValidation.None)
+                    .ExecuteBufferedAsync();
+            }
+            else
+            {
+                if (!AppManager.Instance.LinuxSudoPwd.IsNullOrEmpty())
+                {
+                    try
+                    {
+                        installResult = await Cli.Wrap("sudo")
+                            .WithArguments(["-S", "-p", "", Global.LinuxBash, "-c", installCmd, "_", stagingPkgPath])
+                            .WithStandardInputPipe(PipeSource.FromString(AppManager.Instance.LinuxSudoPwd + "\n"))
+                            .WithValidation(CommandResultValidation.None)
+                            .ExecuteBufferedAsync();
+                    }
+                    catch
+                    {
+                        installResult = null;
+                    }
+                }
+
+                if (installResult is not { ExitCode: 0 })
+                {
+                    try
+                    {
+                        installResult = await Cli.Wrap("pkexec")
+                            .WithArguments([Global.LinuxBash, "-c", installCmd, "_", stagingPkgPath])
+                            .WithValidation(CommandResultValidation.None)
+                            .ExecuteBufferedAsync();
+                    }
+                    catch
+                    {
+                        installResult = null;
+                    }
+
+                    // Fallback to interactive terminal sudo if no Polkit GUI agent is available (126 = user cancelled)
+                    if (installResult is null || (installResult.ExitCode is not 0 and not 126
+                        && (installResult.StandardError.Contains("authentication agent", StringComparison.OrdinalIgnoreCase)
+                            || installResult.StandardError.Contains("Error getting authority", StringComparison.OrdinalIgnoreCase))))
+                    {
+                        var termScript =
+                            "status_file=\"$2\"; " +
+                            "for term in x-terminal-emulator gnome-terminal konsole xfce4-terminal mate-terminal kitty alacritty xterm; do " +
+                            "  if command -v \"$term\" >/dev/null 2>&1; then " +
+                            "    \"$term\" -e /bin/bash -c 'sudo /bin/bash -c \"$1\" _ \"$2\"; echo $? > \"$3\"' _ \"$3\" \"$1\" \"$status_file\" && break; " +
+                            "  fi; " +
+                            "done";
+                        var statusFile = Path.Combine(Path.GetTempPath(), $"v2rayN-upg-rc-{Utils.GetGuid(false)}");
+                        try
+                        {
+                            await Cli.Wrap(Global.LinuxBash)
+                                .WithArguments(["-c", termScript, "_", stagingPkgPath, statusFile, installCmd])
+                                .WithValidation(CommandResultValidation.None)
+                                .ExecuteBufferedAsync();
+                            if (File.Exists(statusFile) && int.TryParse((await File.ReadAllTextAsync(statusFile)).Trim(), out var rc))
+                            {
+                                installResult = new BufferedCommandResult(rc, DateTimeOffset.Now, DateTimeOffset.Now, string.Empty, string.Empty);
+                            }
+                        }
+                        finally
+                        {
+                            try { if (File.Exists(statusFile)) File.Delete(statusFile); } catch { }
+                        }
+                    }
+                }
+            }
+
+            if (installResult is not { ExitCode: 0 })
+            {
+                var errDetail = string.IsNullOrWhiteSpace(installResult?.StandardError)
+                    ? installResult?.StandardOutput
+                    : installResult?.StandardError;
+                var msg = string.IsNullOrWhiteSpace(errDetail)
+                    ? $"ExitCode={installResult?.ExitCode ?? -1}"
+                    : errDetail.Trim();
+                Logging.SaveLog($"Linux package upgrade failed ({installResult?.ExitCode}): {msg}");
+                await UpdateView(_v2rayN, msg);
+                return false;
+            }
+
+            await UpdateView(_v2rayN, ResUI.MsgUpdateV2rayCoreSuccessfully);
+
+            var launchExe = File.Exists("/usr/bin/v2rayn") ? "/usr/bin/v2rayn" : Utils.GetExePath();
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = Global.LinuxBash,
+                ArgumentList =
+                {
+                    "-c",
+                    "nohup /bin/bash -c 'pid=\"$1\"; exe=\"$2\"; for _ in $(seq 1 50); do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.2; done; exec \"$exe\"' _ \"$1\" \"$2\" >/dev/null 2>&1 &",
+                    "_",
+                    Environment.ProcessId.ToString(),
+                    launchExe,
+                },
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = Utils.GetHomePath() ?? "/",
+            });
+
+            await AppManager.Instance.AppExitAsync(true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog("UpgradeLinuxManagedPackageAsync", ex);
+            await UpdateView(_v2rayN, ex.Message);
+            return false;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(stagingPkgPath))
+                {
+                    File.Delete(stagingPkgPath);
+                }
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -359,7 +532,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
     {
         foreach (var item in _lstUpdated)
         {
-            if (item.FileName.IsNullOrEmpty() || item.IsGeoFile)
+            if (item.FileName.IsNullOrEmpty() || item.IsGeoFile || item.CoreType == _v2rayN)
             {
                 continue;
             }

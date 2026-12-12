@@ -44,7 +44,10 @@ public partial class UpdateService(DownloadService downloadService, Config confi
             await UpdateFunc(false, result.Msg);
 
             url = result.Url!;
-            fileName = Utils.GetTempPath(Utils.GetGuid());
+            var ext = url.EndsWith(".deb", StringComparison.OrdinalIgnoreCase) ? ".deb"
+                : url.EndsWith(".rpm", StringComparison.OrdinalIgnoreCase) ? ".rpm"
+                : string.Empty;
+            fileName = Utils.GetTempPath(Utils.GetGuid() + ext);
             await downloadService.DownloadFileAsync(new() { FileUrl = url, FilePath = fileName }, cancellationToken);
         }
         else
@@ -342,7 +345,7 @@ public partial class UpdateService(DownloadService downloadService, Config confi
         }
         else if (Utils.IsLinux())
         {
-            return RuntimeInformation.ProcessArchitecture switch
+            var url = RuntimeInformation.ProcessArchitecture switch
             {
                 Architecture.Arm64 => coreInfo?.DownloadUrlLinuxArm64,
                 Architecture.RiscV64 => coreInfo?.DownloadUrlLinuxRiscV64,
@@ -350,6 +353,20 @@ public partial class UpdateService(DownloadService downloadService, Config confi
                 Architecture.X64 => coreInfo?.DownloadUrlLinux64,
                 _ => null,
             };
+
+            if (coreInfo?.CoreType == ECoreType.v2rayN && Utils.IsPackagedInstall())
+            {
+                if (Utils.IsLinuxDebManagedInstall())
+                {
+                    url = url?.Replace(".zip", ".deb");
+                }
+                else if (Utils.IsLinuxRpmManagedInstall())
+                {
+                    url = url?.Replace("v2rayN-linux-", "v2rayN-linux-rhel-").Replace(".zip", ".rpm");
+                }
+            }
+
+            return url;
         }
         else if (Utils.IsMacOS())
         {
