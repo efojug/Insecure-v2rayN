@@ -17,6 +17,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
     public ReactiveCommand<RxVoid, RxVoid> CheckOnlyCmd { get; }
 
     [Reactive] public partial bool EnableUpdateViaProxy { get; set; }
+    [Reactive] public partial bool EnableCheckSnapshot { get; set; }
 
     public CheckUpdateViewModel()
     {
@@ -37,9 +38,13 @@ public partial class CheckUpdateViewModel : MyReactiveObject
         });
 
         EnableUpdateViaProxy = _config.CheckUpdateItem.UpdateViaProxy;
+        EnableCheckSnapshot = _config.CheckUpdateItem.CheckSnapshot;
 
         this.WhenAnyValue(x => x.EnableUpdateViaProxy)
             .Subscribe(c => _ = OnUpdateViaProxyChanged());
+
+        this.WhenAnyValue(x => x.EnableCheckSnapshot)
+            .Subscribe(c => _ = OnCheckSnapshotChanged());
 
         AppEvents.HasUpdateNotified
          .AsObservable()
@@ -115,6 +120,16 @@ public partial class CheckUpdateViewModel : MyReactiveObject
         await SaveSelectedCoreTypes();
     }
 
+    private async Task OnCheckSnapshotChanged()
+    {
+        if (_config.CheckUpdateItem.CheckSnapshot == EnableCheckSnapshot)
+        {
+            return;
+        }
+        _config.CheckUpdateItem.CheckSnapshot = EnableCheckSnapshot;
+        await SaveSelectedCoreTypes();
+    }
+
     private async Task SaveSelectedCoreTypes()
     {
         _config.CheckUpdateItem.SelectedCoreTypes =
@@ -168,10 +183,16 @@ public partial class CheckUpdateViewModel : MyReactiveObject
 
             using var downloadService = await DownloadService.CreateDownloadServiceWithCheck(EnableUpdateViaProxy);
             var updateService = new UpdateService(downloadService, _config, async (success, msg) => await Task.CompletedTask);
-            var result = await updateService.CheckHasUpdateOnly(item.CoreType.Value, item.IsCheckPreRelease);
+            var result = await updateService.CheckHasUpdateOnly(
+                item.CoreType.Value,
+                item.IsCheckPreRelease,
+                checkSnapshot: EnableCheckSnapshot && item.CoreType == _v2rayN);
             if (result.Success && result.Version != null)
             {
-                await UpdateView(item.CoreType, string.Format(ResUI.MsgCheckUpdateHasNewVersion, item.CoreType, result.Version));
+                var msg = !string.IsNullOrEmpty(result.Msg)
+                    ? result.Msg
+                    : string.Format(ResUI.MsgCheckUpdateHasNewVersion, item.CoreType, result.Version);
+                await UpdateView(item.CoreType, msg);
             }
             else
             {
@@ -266,7 +287,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
             }
         }
         using var downloadService = await DownloadService.CreateDownloadServiceWithCheck(EnableUpdateViaProxy);
-        await new UpdateService(downloadService, _config, _updateUI).CheckUpdateGuiN(preRelease)
+        await new UpdateService(downloadService, _config, _updateUI).CheckUpdateGuiN(preRelease, checkSnapshot: EnableCheckSnapshot)
             .ContinueWith(t => UpdatedPlusPlus(_v2rayN, ""));
     }
 

@@ -96,4 +96,20 @@ public static class LinuxAutoRedirectTexts
     public static string MsgInvalidBridgeNotifySocketPath(string path) =>
         IsZh ? $"无效的网桥通知 Unix Socket 路径 '{path}'（必须是以 '/' 开头的绝对路径且长度不超过 100 字节）。"
              : $"Invalid bridge notify Unix socket path '{path}' (must be an absolute path starting with '/' and <= 100 bytes).";
+
+    public static string TbCheckSnapshotUpdate =>
+        IsZh ? "检查 Snapshot (最新构建)" : "Check Snapshot (Latest Build)";
+
+    public static string MsgSnapshotNotFound =>
+        IsZh ? "暂未找到可用的 snapshot 预发布构建。" : "No snapshot pre-release build found yet.";
+
+    public static string MsgAlreadyLatestSnapshot(string shortSha) =>
+        IsZh ? $"当前已是最新 Snapshot 构建 ({shortSha})"
+             : $"Already on latest Snapshot build ({shortSha})";
+
+    public static string MsgNewSnapshotAvailable(string remoteShortSha, string localShortSha) =>
+        string.IsNullOrEmpty(localShortSha)
+            ? (IsZh ? $"发现最新 Snapshot 构建: {remoteShortSha}" : $"New Snapshot build available: {remoteShortSha}")
+            : (IsZh ? $"发现最新 Snapshot 构建: {remoteShortSha}（当前: {localShortSha}）"
+                    : $"New Snapshot build available: {remoteShortSha} (current: {localShortSha})");
 }

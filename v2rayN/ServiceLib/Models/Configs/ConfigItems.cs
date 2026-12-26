@@ -256,6 +256,7 @@ public class WebDavItem
 public class CheckUpdateItem
 {
     public bool UpdateViaProxy { get; set; } = true;
+    public bool CheckSnapshot { get; set; } = false;
     public List<string>? SelectedCoreTypes { get; set; }
     public List<string>? CheckPreReleaseCoreTypes { get; set; }
 }

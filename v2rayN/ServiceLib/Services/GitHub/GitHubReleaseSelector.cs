@@ -12,9 +12,17 @@ public static class GitHubReleaseSelector
             return null;
         }
 
+        var semverReleases = releases
+            .Where(r => !r.Draft && SemanticVersion.TryParse(r.TagName, out _))
+            .ToList();
+        if (semverReleases.Count == 0)
+        {
+            return null;
+        }
+
         var release = preRelease
-            ? releases.FirstOrDefault()
-            : releases.FirstOrDefault(r => r.Prerelease == false);
+            ? semverReleases.FirstOrDefault()
+            : semverReleases.FirstOrDefault(r => r.Prerelease == false);
         var tagName = release?.TagName;
         if (lockedMaxVersion == null)
         {
@@ -27,7 +35,7 @@ public static class GitHubReleaseSelector
             return tagName;
         }
 
-        var fallbackRelease = releases
+        var fallbackRelease = semverReleases
             .Where(r => preRelease || !r.Prerelease)
             .Select(r => new { Release = r, IsValid = SemanticVersion.TryParse(r.TagName, out var v), Version = v })
             .Where(x => x.IsValid && x.Version <= lockedMaxVersion)

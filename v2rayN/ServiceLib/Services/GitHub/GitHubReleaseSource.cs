@@ -3,8 +3,68 @@ namespace ServiceLib.Services.GitHub;
 /// <summary>
 ///     Discovers the latest release tag of a core on GitHub: releases/latest redirect, releases API or the git references.
 /// </summary>
-public class GitHubReleaseSource(DownloadService downloadService, Func<GitHubReleaseProgress, Task>? progressFunc = null)
+public partial class GitHubReleaseSource(DownloadService downloadService, Func<GitHubReleaseProgress, Task>? progressFunc = null)
 {
+    public const string SnapshotTag = "snapshot";
+
+    [GeneratedRegex(@"SnapshotCommit:\s*(?<sha>[0-9a-fA-F]{7,40})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SnapshotCommitRegex();
+
+    public async Task<(bool Exists, string? CommitSha)> GetSnapshotReleaseAsync(CoreInfo coreInfo, CancellationToken cancellationToken = default)
+    {
+        await Report(coreInfo, EGitHubReleaseStage.GitRefs);
+        var refsContent = await downloadService.TryDownloadString(coreInfo.GitInfoRefsUrl, cancellationToken);
+        var sha = GitHubRefsParser.TryParseTagCommitSha(refsContent, SnapshotTag);
+        if (!string.IsNullOrEmpty(sha))
+        {
+            try
+            {
+                using var httpClient = new HttpClient(downloadService.Handler, false);
+                using var request = new HttpRequestMessage(HttpMethod.Head, $"{coreInfo.Url}/tag/{SnapshotTag}");
+                using var response = await httpClient.SendAsync(request, cancellationToken);
+                if (response.IsSuccessStatusCode)
+                {
+                    return (true, sha);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Fall through to Releases API
+            }
+        }
+
+        await Report(coreInfo, EGitHubReleaseStage.ReleasesApi);
+        var apiJson = await downloadService.TryDownloadString(coreInfo.ReleaseApiUrl, cancellationToken);
+        if (!apiJson.IsNullOrEmpty())
+        {
+            var releases = JsonUtils.Deserialize<List<GitHubRelease>>(apiJson);
+            var snap = releases?.FirstOrDefault(r =>
+                !r.Draft && string.Equals(r.TagName, SnapshotTag, StringComparison.OrdinalIgnoreCase));
+            if (snap is not null)
+            {
+                var bodyMatch = SnapshotCommitRegex().Match(snap.Body ?? string.Empty);
+                if (bodyMatch.Success)
+                {
+                    return (true, bodyMatch.Groups["sha"].Value.ToLowerInvariant());
+                }
+
+                var commitish = snap.TargetCommitish?.Trim();
+                if (!string.IsNullOrEmpty(commitish) && commitish.Length >= 7 && commitish.All(Uri.IsHexDigit))
+                {
+                    return (true, commitish.ToLowerInvariant());
+                }
+
+                return (true, null);
+            }
+        }
+
+        return (false, null);
+    }
+
     public async Task<string?> GetLatestTag(CoreInfo coreInfo, bool preRelease, CancellationToken cancellationToken = default)
     {
         if (preRelease || coreInfo.LockedMaxVersion != null)

@@ -71,4 +71,80 @@ public static class GitHubRefsParser
 
         return tags;
     }
+
+    public static string? TryParseTagCommitSha(string? content, string tagName)
+    {
+        if (content.IsNullOrEmpty() || string.IsNullOrWhiteSpace(tagName))
+        {
+            return null;
+        }
+
+        var expectedRef = $"{TargetRefPrefix}{tagName}";
+        var expectedPeeledRef = $"{expectedRef}^{{}}";
+        string? directSha = null;
+        string? peeledSha = null;
+
+        var remaining = content.AsSpan();
+        while (!remaining.IsEmpty)
+        {
+            var newlineIndex = remaining.IndexOf('\n');
+            var line = newlineIndex >= 0 ? remaining[..newlineIndex] : remaining;
+            remaining = newlineIndex >= 0 ? remaining[(newlineIndex + 1)..] : ReadOnlySpan<char>.Empty;
+
+            line = line.TrimEnd('\r');
+            if (line.StartsWith("0000", StringComparison.Ordinal))
+            {
+                line = line[4..];
+            }
+            if (line.Length <= 4)
+            {
+                continue;
+            }
+
+            var payload = line[4..];
+            var spaceIndex = payload.IndexOf(' ');
+            if (spaceIndex <= 0)
+            {
+                continue;
+            }
+
+            var shaSpan = payload[..spaceIndex].Trim();
+            var refSpan = payload[(spaceIndex + 1)..].Trim();
+            var nulIndex = refSpan.IndexOf('\0');
+            if (nulIndex >= 0)
+            {
+                refSpan = refSpan[..nulIndex].TrimEnd();
+            }
+
+            if (shaSpan.Length < 7)
+            {
+                continue;
+            }
+
+            var isHex = true;
+            foreach (var ch in shaSpan)
+            {
+                if (!Uri.IsHexDigit(ch))
+                {
+                    isHex = false;
+                    break;
+                }
+            }
+            if (!isHex)
+            {
+                continue;
+            }
+
+            if (refSpan.Equals(expectedPeeledRef.AsSpan(), StringComparison.Ordinal))
+            {
+                peeledSha = shaSpan.ToString().ToLowerInvariant();
+            }
+            else if (refSpan.Equals(expectedRef.AsSpan(), StringComparison.Ordinal))
+            {
+                directSha = shaSpan.ToString().ToLowerInvariant();
+            }
+        }
+
+        return peeledSha ?? directSha;
+    }
 }

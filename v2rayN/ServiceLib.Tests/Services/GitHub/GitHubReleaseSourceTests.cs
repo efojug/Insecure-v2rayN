@@ -101,6 +101,82 @@ public class GitHubReleaseSourceTests
         await string.Join(",", stages).Should().BeEqualTo("GitRefs,GitRefsFailed,ReleasesApi,ReleasesApiFailed");
     }
 
+    [Test]
+    public async Task SelectTag_ShouldIgnoreRollingSnapshotTagDuringNormalPreReleaseSelection()
+    {
+        var releases = new List<GitHubRelease>
+        {
+            new() { TagName = "snapshot", Prerelease = true, Draft = false },
+            new() { TagName = "8.0.6", Prerelease = true, Draft = false },
+            new() { TagName = "7.24.4", Prerelease = false, Draft = false },
+        };
+
+        await GitHubReleaseSelector.SelectTag(releases, preRelease: true, lockedMaxVersion: null).Should().BeEqualTo("8.0.6");
+        await GitHubReleaseSelector.SelectTag(releases, preRelease: false, lockedMaxVersion: null).Should().BeEqualTo("7.24.4");
+    }
+
+    [Test]
+    public async Task GetSnapshotReleaseAsync_ShouldResolveCommitShaFromGitRefsAndFallbackToReleasesApi()
+    {
+        const string expectedSha = "72bd470d23e2243ad209e61769f64e00fae94b1c";
+
+        // 1. Primary channel: git info/refs + HEAD /tag/snapshot
+        await using (var server1 = new RouteServer())
+        {
+            var pktLine = $"003f{expectedSha} refs/tags/snapshot\n0000";
+            server1.Map("/info/refs", 200, pktLine);
+            server1.Map("/tag/snapshot", 200);
+
+            await CertPemManager.Instance.Init(new Config { GuiItem = new GUIItem() });
+            using var downloadService = new DownloadService();
+            var source = new GitHubReleaseSource(downloadService);
+            var coreInfo = new CoreInfo
+            {
+                CoreType = ECoreType.v2rayN,
+                Url = server1.Url,
+                ReleaseApiUrl = $"{server1.Url}/releases",
+                GitInfoRefsUrl = $"{server1.Url}/info/refs",
+            };
+
+            var (exists, sha) = await source.GetSnapshotReleaseAsync(coreInfo);
+            await exists.Should().BeTrue();
+            await sha.Should().BeEqualTo(expectedSha);
+        }
+
+        // 2. Fallback channel: Releases API body with SnapshotCommit marker
+        await using (var server2 = new RouteServer())
+        {
+            server2.Map("/info/refs", 500);
+            server2.Map("/releases", 200, $$"""
+                [
+                  {
+                    "tag_name": "snapshot",
+                    "prerelease": true,
+                    "draft": false,
+                    "body": "Rolling build\n- SnapshotCommit: {{expectedSha}}\n"
+                  }
+                ]
+                """);
+
+            using var downloadService = new DownloadService();
+            var source = new GitHubReleaseSource(downloadService);
+            var coreInfo = new CoreInfo
+            {
+                CoreType = ECoreType.v2rayN,
+                Url = server2.Url,
+                ReleaseApiUrl = $"{server2.Url}/releases",
+                GitInfoRefsUrl = $"{server2.Url}/info/refs",
+            };
+
+            var (exists, sha) = await source.GetSnapshotReleaseAsync(coreInfo);
+            await exists.Should().BeTrue();
+            await sha.Should().BeEqualTo(expectedSha);
+        }
+
+        await UpdateService.IsSameCommitSha("72bd470d", expectedSha).Should().BeTrue();
+        await UpdateService.IsSameCommitSha("84c56bfe", expectedSha).Should().BeFalse();
+    }
+
     private static async Task<string?> GetLatestTag(RouteServer server, List<EGitHubReleaseStage> stages,
         bool preRelease, SemanticVersion? lockedMaxVersion)
     {

@@ -952,6 +952,36 @@ public class Utils
         }
     }
 
+    public static string GetBuildCommitSha()
+    {
+        try
+        {
+            var infoVer = Assembly.GetExecutingAssembly()?
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+                .InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(infoVer))
+            {
+                var plusIdx = infoVer.IndexOf('+');
+                if (plusIdx >= 0 && plusIdx + 1 < infoVer.Length)
+                {
+                    var meta = infoVer[(plusIdx + 1)..].Trim();
+                    var dotIdx = meta.IndexOf('.');
+                    var candidate = dotIdx > 0 ? meta[..dotIdx] : meta;
+                    if (candidate.Length >= 7 && candidate.All(Uri.IsHexDigit))
+                    {
+                        return candidate.ToLowerInvariant();
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+        }
+
+        return string.Empty;
+    }
+
     public static string GetRuntimeInfo()
     {
         return $"{Utils.GetVersion()} | {Utils.StartupPath()} | {Utils.GetExePath()} | {Environment.OSVersion}";

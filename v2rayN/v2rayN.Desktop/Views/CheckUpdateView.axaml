@@ -2,6 +2,7 @@
     x:Class="v2rayN.Desktop.Views.CheckUpdateView"
     xmlns="https://github.com/avaloniaui"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:common="clr-namespace:ServiceLib.Common;assembly=ServiceLib"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:dd="clr-namespace:v2rayN.Desktop.DesignData"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -32,6 +33,16 @@
                     Text="{x:Static resx:ResUI.TbSettingsEnableUpdateViaProxy}" />
                 <ToggleSwitch
                     x:Name="togEnableUpdateViaProxy"
+                    Margin="{StaticResource Margin4}"
+                    HorizontalAlignment="Left" />
+
+                <TextBlock
+                    Margin="{StaticResource Margin4}"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Center"
+                    Text="{x:Static common:LinuxAutoRedirectTexts.TbCheckSnapshotUpdate}" />
+                <ToggleSwitch
+                    x:Name="togEnableCheckSnapshot"
                     Margin="{StaticResource Margin4}"
                     HorizontalAlignment="Left" />
 

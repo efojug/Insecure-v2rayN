@@ -8,7 +8,7 @@ public partial class UpdateService(DownloadService downloadService, Config confi
 
     private GitHubReleaseSource ReleaseSource => field ??= new(downloadService, progress => UpdateFunc(false, GetProgressMsg(progress)));
 
-    public async Task CheckUpdateGuiN(bool preRelease, CancellationToken cancellationToken = default)
+    public async Task CheckUpdateGuiN(bool preRelease, CancellationToken cancellationToken = default, bool checkSnapshot = false)
     {
         var url = string.Empty;
         var fileName = string.Empty;
@@ -37,7 +37,9 @@ public partial class UpdateService(DownloadService downloadService, Config confi
         };
 
         await UpdateFunc(false, string.Format(ResUI.MsgStartUpdating, ECoreType.v2rayN));
-        var result = await CheckUpdateAsync(ECoreType.v2rayN, preRelease, cancellationToken);
+        var result = checkSnapshot
+            ? await CheckSnapshotUpdateAsync(cancellationToken)
+            : await CheckUpdateAsync(ECoreType.v2rayN, preRelease, cancellationToken);
         if (result.Success)
         {
             await UpdateFunc(false, string.Format(ResUI.MsgParsingSuccessfully, ECoreType.v2rayN));
@@ -114,11 +116,20 @@ public partial class UpdateService(DownloadService downloadService, Config confi
         }
     }
 
-    public async Task<UpdateResult> CheckHasUpdateOnly(ECoreType type, bool preRelease, CancellationToken cancellationToken = default)
+    public async Task<UpdateResult> CheckHasUpdateOnly(
+        ECoreType type,
+        bool preRelease,
+        CancellationToken cancellationToken = default,
+        bool checkSnapshot = false)
     {
         if (!CoreInfoManager.Instance.IsCheckUpdateSupported(type))
         {
             return new UpdateResult(false, ResUI.MsgNotSupport);
+        }
+
+        if (type == ECoreType.v2rayN && checkSnapshot)
+        {
+            return await CheckSnapshotUpdateAsync(cancellationToken);
         }
 
         var checkPreRelease = CoreInfoManager.Instance.GetCheckPreRelease(type, preRelease);
@@ -128,6 +139,7 @@ public partial class UpdateService(DownloadService downloadService, Config confi
     public async Task<List<string>> CheckHasUpdateOnlyAll(CancellationToken cancellationToken = default)
     {
         var msgs = new List<string>();
+        var checkSnapshot = _config?.CheckUpdateItem.CheckSnapshot ?? false;
         foreach (var type in CoreInfoManager.Instance.GetCheckUpdateCoreTypes())
         {
             if (!(_config.CheckUpdateItem.SelectedCoreTypes?.Contains(type.ToString()) ?? true))
@@ -136,10 +148,12 @@ public partial class UpdateService(DownloadService downloadService, Config confi
             }
 
             var preRelease = _config.CheckUpdateItem.CheckPreReleaseCoreTypes?.Contains(type.ToString()) ?? false;
-            var result = await CheckHasUpdateOnly(type, preRelease, cancellationToken);
+            var result = await CheckHasUpdateOnly(type, preRelease, cancellationToken, checkSnapshot && type == ECoreType.v2rayN);
             if (result.Success && result.Version != null)
             {
-                var msg = string.Format(ResUI.MsgCheckUpdateHasNewVersion, type, result.Version);
+                var msg = !string.IsNullOrEmpty(result.Msg)
+                    ? result.Msg
+                    : string.Format(ResUI.MsgCheckUpdateHasNewVersion, type, result.Version);
                 msgs.Add(msg);
                 AppManager.Instance.SetLastCheckUpdateResult(type, msg);
             }
@@ -164,6 +178,86 @@ public partial class UpdateService(DownloadService downloadService, Config confi
     }
 
     #region CheckUpdate private
+
+    private async Task<UpdateResult> CheckSnapshotUpdateAsync(CancellationToken cancellationToken = default)
+    {
+        if (!CoreInfoManager.Instance.IsCheckUpdateSupported(ECoreType.v2rayN))
+        {
+            return new UpdateResult(false, ResUI.MsgNotSupport);
+        }
+
+        try
+        {
+            var coreInfo = CoreInfoManager.Instance.GetCoreInfo(ECoreType.v2rayN);
+            if (coreInfo == null)
+            {
+                return new UpdateResult(false, string.Empty);
+            }
+
+            var (exists, remoteSha) = await ReleaseSource.GetSnapshotReleaseAsync(coreInfo, cancellationToken);
+            if (!exists)
+            {
+                return new UpdateResult(false, LinuxAutoRedirectTexts.MsgSnapshotNotFound);
+            }
+
+            var localSha = Utils.GetBuildCommitSha();
+            if (IsSameCommitSha(localSha, remoteSha))
+            {
+                return new UpdateResult(false, LinuxAutoRedirectTexts.MsgAlreadyLatestSnapshot(ShortSha(localSha)));
+            }
+
+            var coreUrl = await GetUrlFromCore(coreInfo) ?? string.Empty;
+            var url = string.Format(coreUrl, GitHubReleaseSource.SnapshotTag);
+            var shortRemote = ShortSha(remoteSha);
+            var shortLocal = ShortSha(localSha);
+            var verStr = string.IsNullOrEmpty(shortRemote)
+                ? $"{Utils.GetVersionInfo()}-snapshot"
+                : $"{Utils.GetVersionInfo()}-snapshot+{shortRemote}";
+
+            return new UpdateResult(true, SemanticVersion.ParseOrZero(verStr))
+            {
+                Msg = LinuxAutoRedirectTexts.MsgNewSnapshotAvailable(
+                    string.IsNullOrEmpty(shortRemote) ? GitHubReleaseSource.SnapshotTag : shortRemote,
+                    shortLocal),
+                Url = url,
+            };
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+            await UpdateFunc(false, ex.Message);
+            return new UpdateResult(false, ex.Message);
+        }
+    }
+
+    public static bool IsSameCommitSha(string? shaA, string? shaB)
+    {
+        if (string.IsNullOrWhiteSpace(shaA) || string.IsNullOrWhiteSpace(shaB))
+        {
+            return false;
+        }
+
+        var a = shaA.Trim();
+        var b = shaB.Trim();
+        if (a.Length < 7 || b.Length < 7)
+        {
+            return false;
+        }
+
+        return a.StartsWith(b, StringComparison.OrdinalIgnoreCase)
+               || b.StartsWith(a, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ShortSha(string? sha)
+    {
+        if (string.IsNullOrWhiteSpace(sha))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = sha.Trim();
+        return trimmed.Length > 8 ? trimmed[..8] : trimmed;
+    }
 
     private async Task<UpdateResult> CheckUpdateAsync(ECoreType type, bool preRelease, CancellationToken cancellationToken = default)
     {
