@@ -103,6 +103,12 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
     [Reactive] public partial string TunRouteExcludeAddress { get; set; }
     [Reactive] public partial string TunIPv4Address { get; set; }
     [Reactive] public partial string TunIPv6Address { get; set; }
+    [Reactive] public partial bool TunAutoRedirect { get; set; }
+    [Reactive] public partial string TunIncludeInterface { get; set; }
+    [Reactive] public partial string TunIncludeMacAddress { get; set; }
+    [Reactive] public partial string TunRouteExcludeAddressSet { get; set; }
+    [Reactive] public partial string TunPreMatchBypass { get; set; }
+    [Reactive] public partial string TunBridgeNotifySocketPath { get; set; }
 
     #endregion Tun mode
 
@@ -231,6 +237,12 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         TunRouteExcludeAddress = Utils.List2String(_config.TunModeItem.RouteExcludeAddress, true);
         TunIPv4Address = _config.TunModeItem.IPv4Address;
         TunIPv6Address = _config.TunModeItem.IPv6Address;
+        TunAutoRedirect = _config.TunModeItem.AutoRedirect;
+        TunIncludeInterface = Utils.List2String(_config.TunModeItem.IncludeInterface);
+        TunIncludeMacAddress = Utils.List2String(_config.TunModeItem.IncludeMacAddress);
+        TunRouteExcludeAddressSet = Utils.List2String(_config.TunModeItem.RouteExcludeAddressSet);
+        TunPreMatchBypass = LinuxTunValidator.FormatPreMatchBypassText(_config.TunModeItem.PreMatchBypassRules);
+        TunBridgeNotifySocketPath = _config.TunModeItem.BridgeNotifySocketPath ?? string.Empty;
 
         #endregion Tun mode
 
@@ -315,6 +327,57 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         {
             NoticeManager.Instance.Enqueue(ResUI.FillFragmentParameterError);
             return;
+        }
+
+        List<string>? normalizedTunInterfaces = _config.TunModeItem.IncludeInterface;
+        List<string>? normalizedTunMacs = _config.TunModeItem.IncludeMacAddress;
+        List<string>? normalizedTunExcludeSets = _config.TunModeItem.RouteExcludeAddressSet;
+        List<TunPreMatchBypassItem>? parsedTunBypassRules = _config.TunModeItem.PreMatchBypassRules;
+        string? normalizedBridgeSocketPath = _config.TunModeItem.BridgeNotifySocketPath;
+
+        if (BlIsLinux)
+        {
+            if (TunAutoRedirect && !TunAutoRoute)
+            {
+                NoticeManager.Instance.Enqueue(LinuxAutoRedirectTexts.MsgAutoRedirectRequiresAutoRoute);
+                return;
+            }
+            if (!LinuxTunValidator.TryNormalizeInterfaces(LinuxTunValidator.SplitTokens(TunIncludeInterface), out normalizedTunInterfaces, out var ifErr))
+            {
+                NoticeManager.Instance.Enqueue(ifErr!);
+                return;
+            }
+            if (!LinuxTunValidator.TryNormalizeMacAddresses(LinuxTunValidator.SplitTokens(TunIncludeMacAddress), out normalizedTunMacs, out var macErr))
+            {
+                NoticeManager.Instance.Enqueue(macErr!);
+                return;
+            }
+            var defaultRouting = await ConfigDbHandler.GetDefaultRouting();
+            if (!LinuxTunValidator.TryValidateRouteExcludeAddressSets(
+                    LinuxTunValidator.SplitTokens(TunRouteExcludeAddressSet),
+                    defaultRouting,
+                    localSrssDirOverride: null,
+                    out normalizedTunExcludeSets,
+                    out var setErr))
+            {
+                NoticeManager.Instance.Enqueue(setErr!);
+                return;
+            }
+            var dnsHijackEnabled = !string.Equals(TunDnsMode, "disabled", StringComparison.OrdinalIgnoreCase);
+            if (!LinuxTunValidator.TryParsePreMatchBypassText(
+                    TunPreMatchBypass,
+                    out parsedTunBypassRules,
+                    out var bypassErr,
+                    dnsHijackEnabled))
+            {
+                NoticeManager.Instance.Enqueue(bypassErr!);
+                return;
+            }
+            if (!LinuxTunValidator.TryNormalizeBridgeSocketPath(TunBridgeNotifySocketPath, out normalizedBridgeSocketPath, out var sockErr))
+            {
+                NoticeManager.Instance.Enqueue(sockErr!);
+                return;
+            }
         }
         var needReboot = EnableStatistics != _config.GuiItem.EnableStatistics
                           || DisplayRealTimeSpeed != _config.GuiItem.DisplayRealTimeSpeed
@@ -404,6 +467,15 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         _config.TunModeItem.RouteExcludeAddress = Utils.String2List(TunRouteExcludeAddress);
         _config.TunModeItem.IPv4Address = TunIPv4Address;
         _config.TunModeItem.IPv6Address = TunIPv6Address;
+        if (BlIsLinux)
+        {
+            _config.TunModeItem.AutoRedirect = TunAutoRedirect;
+            _config.TunModeItem.IncludeInterface = normalizedTunInterfaces;
+            _config.TunModeItem.IncludeMacAddress = normalizedTunMacs;
+            _config.TunModeItem.RouteExcludeAddressSet = normalizedTunExcludeSets;
+            _config.TunModeItem.PreMatchBypassRules = parsedTunBypassRules;
+            _config.TunModeItem.BridgeNotifySocketPath = normalizedBridgeSocketPath;
+        }
 
         //coreType
         await SaveCoreType();

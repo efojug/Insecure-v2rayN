@@ -150,6 +150,23 @@ public class TunModeItem
     public List<string>? RouteExcludeAddress { get; set; }
     public string IPv4Address { get; set; }
     public string IPv6Address { get; set; }
+    public bool AutoRedirect { get; set; } = false;
+    public List<string>? IncludeInterface { get; set; }
+    public List<string>? IncludeMacAddress { get; set; }
+    public List<string>? RouteExcludeAddressSet { get; set; }
+    public List<TunPreMatchBypassItem>? PreMatchBypassRules { get; set; }
+    public string? BridgeNotifySocketPath { get; set; }
+}
+
+public class TunPreMatchBypassItem
+{
+    public bool Enabled { get; set; } = true;
+    public List<string>? Network { get; set; }
+    public List<string>? SourceIpCidr { get; set; }
+    public List<string>? IpCidr { get; set; }
+    public List<int>? Port { get; set; }
+    public List<string>? PortRange { get; set; }
+    public bool DirectFallback { get; set; } = false;
 }
 
 public class SpeedTestItem

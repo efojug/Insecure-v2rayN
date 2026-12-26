@@ -80,6 +80,13 @@ public partial class CoreConfigSingboxService
                     tunInbound.address.Add(address6);
                 }
                 tunInbound.route_exclude_address = _config.TunModeItem.RouteExcludeAddress;
+                if (context.LinuxTunOptions is { } linuxTun)
+                {
+                    tunInbound.auto_redirect = true;
+                    tunInbound.include_interface = linuxTun.IncludeInterface;
+                    tunInbound.include_mac_address = linuxTun.IncludeMacAddress;
+                    tunInbound.route_exclude_address_set = linuxTun.RouteExcludeAddressSet;
+                }
 
                 _coreConfig.inbounds.Add(tunInbound);
             }

@@ -220,7 +220,7 @@ jobs:
              echo "${ASSETS}" | grep -qx "v2rayN-windows-64.exe" && \
              echo "${ASSETS}" | grep -qx "v2rayN-windows-64.zip" && \
              echo "${ASSETS}" | grep -qx "v2rayN-linux-64.zip" && \
-             echo "${REL_BODY}" | grep -q "Linux.*deb.*自动下载"; then
+             echo "${REL_BODY}" | grep -q "auto_redirect"; then
             RELEASE_COMPLETE="true"
           else
             RELEASE_COMPLETE="false"
@@ -648,6 +648,7 @@ jobs:
           - 全面恢复并增强 \`Trojan\`、\`VLESS\`、\`VMess\`（含 Base64 JSON 与标准 URI 格式）、\`Hysteria2\`、\`TUIC\`、\`AnyTLS\` 分享链接/订阅导入导出的 \`allowInsecure\` / \`insecure\` / \`allow_insecure\`（兼容 \`1\` 与 \`true\`）解析
           - 应用内 **检查更新** 已指向本仓库 \`${GITHUB_REPOSITORY}\`，并移除主界面推广按钮与推广链接
           - 支持 Linux \`.deb\` / \`.rpm\` 安装版（\`/opt/v2rayN\`）在应用内直接检查本体更新、自动下载对应安装包、弹窗提权安装并自动重启
+          - 支持 Linux \`sing-box\` 双栈透明网关分流（\`auto_redirect\` / \`include_interface\` / \`include_mac_address\`、静态 IP 规则集内核排除 \`route_exclude_address_set\`、预匹配内核直通 \`action=bypass\` 及外部网桥 Unix Socket 启停联动）
           EOF
 
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then

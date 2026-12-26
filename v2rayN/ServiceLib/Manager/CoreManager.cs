@@ -14,6 +14,7 @@ public class CoreManager
 
     private ProcessService? _processService;
     private ProcessService? _processPreService;
+    private LinuxTunInstanceRecord? _activeLinuxTunInstance;
     private bool _linuxSudo = false;
     private Func<bool, string, Task>? _updateFunc;
     private const string _tag = "CoreHandler";
@@ -107,6 +108,13 @@ public class CoreManager
 
         AppManager.Instance.RunningCoreType = preContext?.RunCoreType ?? mainContext.RunCoreType;
 
+        var candidateTunInstance = LinuxBridgeNotifier.CreateRecordIfApplicable(mainContext, preContext);
+        Interlocked.Exchange(ref _activeLinuxTunInstance, candidateTunInstance);
+        if (candidateTunInstance is not null)
+        {
+            await LinuxBridgeNotifier.NotifyCandidateStartedAsync(candidateTunInstance);
+        }
+
         if (_processService != null)
         {
             await UpdateFunc(true, $"{node.GetSummary()}");
@@ -158,6 +166,12 @@ public class CoreManager
     {
         try
         {
+            var previousTunInstance = Interlocked.Exchange(ref _activeLinuxTunInstance, null);
+            if (previousTunInstance is not null)
+            {
+                await LinuxBridgeNotifier.NotifyRevokingAsync(previousTunInstance);
+            }
+
             if (_linuxSudo)
             {
                 await CoreAdminManager.Instance.KillProcessAsLinuxSudo();

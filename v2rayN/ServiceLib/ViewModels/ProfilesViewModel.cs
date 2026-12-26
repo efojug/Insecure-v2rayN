@@ -793,7 +793,7 @@ public partial class ProfilesViewModel : MyReactiveObject
             return;
         }
 
-        var (context, validatorResult) = await CoreConfigContextBuilder.Build(_config, item);
+        var (context, validatorResult) = await CoreConfigContextBuilder.BuildForClientExport(_config, item);
         if (NoticeManager.Instance.NotifyValidatorResult(validatorResult) && !validatorResult.Success)
         {
             return;
@@ -824,7 +824,7 @@ public partial class ProfilesViewModel : MyReactiveObject
         {
             return;
         }
-        var (context, validatorResult) = await CoreConfigContextBuilder.Build(_config, item);
+        var (context, validatorResult) = await CoreConfigContextBuilder.BuildForClientExport(_config, item);
         if (NoticeManager.Instance.NotifyValidatorResult(validatorResult) && !validatorResult.Success)
         {
             return;

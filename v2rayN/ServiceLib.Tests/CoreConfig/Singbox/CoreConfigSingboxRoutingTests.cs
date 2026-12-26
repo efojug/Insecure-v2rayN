@@ -464,4 +464,285 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
         var actual = resolveIndex < 0 ? 0 : resolveIndex < ipIndex ? 1 : 2;
         await actual.Should().BeEqualTo(expected);
     }
+
+    [Test]
+    public async Task GenerateClientConfigContent_LinuxTunRouteExcludeAddressSet_ShouldDefineVerifiedIpRulesetsWithoutDuplicates()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"v2rayn-tun-rs-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var localSrsFile = Path.Combine(tempDir, "lan-only-ipset.srs");
+            var sharedGeoIpSrsFile = Path.Combine(tempDir, "geoip-shared-lan.srs");
+            await File.WriteAllBytesAsync(localSrsFile, [0x01, 0x02]);
+            await File.WriteAllBytesAsync(sharedGeoIpSrsFile, [0x01, 0x02]);
+
+            var customRulesetFile = Path.Combine(tempDir, "custom-rulesets.json");
+            await File.WriteAllTextAsync(customRulesetFile, """
+                [
+                  {
+                    "tag": "tun-inline-ipset",
+                    "type": "inline",
+                    "rules": [
+                      { "ip_cidr": ["198.51.100.0/24", "2001:db8:10::/48"] }
+                    ]
+                  }
+                ]
+                """);
+
+            var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            config.TunModeItem.EnableTun = true;
+            config.TunModeItem.AutoRoute = true;
+            config.TunModeItem.AutoRedirect = true;
+            config.TunModeItem.RouteExcludeAddressSet = ["lan-only-ipset", "geoip-shared-lan", "tun-inline-ipset"];
+            CoreConfigTestFactory.BindAppManagerConfig(config);
+
+            var routingItem = new RoutingItem
+            {
+                Id = "r-tun-rs",
+                Remarks = "tun-rs",
+                CustomRulesetPath4Singbox = customRulesetFile,
+                RuleSet = JsonUtils.Serialize(new List<RulesItem>
+                {
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        OutboundTag = Global.DirectTag,
+                        Ip = ["geoip:shared-lan"],
+                    }
+                }),
+                DomainStrategy = Global.AsIs,
+                DomainStrategy4Singbox = string.Empty,
+            };
+
+            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-main", "main");
+            var baseCtx = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+            {
+                IsLinux = true,
+                IsWindows = false,
+                IsTunEnabled = true,
+                RoutingItem = routingItem,
+            };
+            var validator = NodeValidatorResult.Empty();
+            var ctx = LinuxTunValidator.ValidateAndBuildSnapshot(
+                baseCtx,
+                validator,
+                hasIndependentPreCore: false,
+                singboxVersionOverride: new Version(1, 14, 11),
+                localSrssDirOverride: tempDir);
+
+            await validator.Success.Should().BeTrue().Because(string.Join("; ", validator.Errors));
+
+            var result = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
+            await result.Success.Should().BeTrue().Because($"ret msg: {result.Msg}");
+            var cfg = JsonUtils.Deserialize<SingboxConfig>(result.Data!.ToString())!;
+
+            var tun = cfg.inbounds.Single(i => i.type == "tun");
+            await tun.route_exclude_address_set!.SequenceEqual(["lan-only-ipset", "geoip-shared-lan", "tun-inline-ipset"]).Should().BeTrue();
+            await cfg.route.rule_set!.Count(rs => rs.tag == "lan-only-ipset").Should().BeEqualTo(1);
+            await cfg.route.rule_set!.Count(rs => rs.tag == "tun-inline-ipset").Should().BeEqualTo(1);
+            await cfg.route.rule_set!.Count(rs => rs.tag == "geoip-shared-lan").Should().BeEqualTo(1);
+            await (cfg.http_clients is null).Should().BeTrue();
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Test]
+    [Arguments("unknown-unverified-ipset")]
+    [Arguments("geosite-cn")]
+    [Arguments("/tmp/custom.srs")]
+    [Arguments("192.168.1.0/24")]
+    public async Task ValidateAndBuildSnapshot_InvalidRouteExcludeAddressSet_ShouldFailValidation(string invalidTag)
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"v2rayn-tun-rs-bad-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            config.TunModeItem.EnableTun = true;
+            config.TunModeItem.AutoRoute = true;
+            config.TunModeItem.AutoRedirect = true;
+            config.TunModeItem.RouteExcludeAddressSet = [invalidTag];
+
+            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-main", "main");
+            var baseCtx = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+            {
+                IsLinux = true,
+                IsWindows = false,
+                IsTunEnabled = true,
+            };
+            var validator = NodeValidatorResult.Empty();
+            var ctx = LinuxTunValidator.ValidateAndBuildSnapshot(
+                baseCtx,
+                validator,
+                hasIndependentPreCore: false,
+                singboxVersionOverride: new Version(1, 14, 11),
+                localSrssDirOverride: tempDir);
+
+            await validator.Success.Should().BeFalse();
+            await ctx.LinuxTunOptions.Should().BeNull();
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Test]
+    public async Task GenerateClientConfigContent_LinuxPreMatchBypass_ShouldEnforceOrderingModeScopeDns53AndUdp443Safety()
+    {
+        var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        config.TunModeItem.EnableTun = true;
+        config.TunModeItem.AutoRoute = true;
+        config.TunModeItem.AutoRedirect = true;
+        config.TunModeItem.IcmpRouting = "direct";
+        config.TunModeItem.EnableIPv6Address = true;
+        config.TunModeItem.PreMatchBypassRules =
+        [
+            new TunPreMatchBypassItem
+            {
+                Enabled = true,
+                Network = ["udp"],
+                SourceIpCidr = ["192.168.1.50/32"],
+                IpCidr = ["192.0.2.0/24", "2001:db8:123::/48"],
+                Port = [30000],
+                DirectFallback = false,
+            },
+            new TunPreMatchBypassItem
+            {
+                Enabled = true,
+                Network = ["tcp", "udp"],
+                IpCidr = ["198.51.100.10/32"],
+                PortRange = ["27000-27010"],
+                DirectFallback = true,
+            },
+        ];
+        CoreConfigTestFactory.BindAppManagerConfig(config);
+
+        var routingItem = new RoutingItem
+        {
+            Id = "r-prematch",
+            Remarks = "prematch-priority",
+            RuleSet = JsonUtils.Serialize(new List<RulesItem>
+            {
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "阻断udp443",
+                    OutboundTag = Global.BlockTag,
+                    Network = "udp",
+                    Port = "443",
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "强制代理Google",
+                    OutboundTag = Global.ProxyTag,
+                    Domain = ["geosite:google"],
+                },
+            }),
+            DomainStrategy = Global.AsIs,
+            DomainStrategy4Singbox = string.Empty,
+        };
+
+        var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-main", "main");
+        var baseCtx = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+        {
+            IsLinux = true,
+            IsWindows = false,
+            IsTunEnabled = true,
+            RoutingItem = routingItem,
+        };
+        var validator = NodeValidatorResult.Empty();
+        var ctx = LinuxTunValidator.ValidateAndBuildSnapshot(
+            baseCtx,
+            validator,
+            hasIndependentPreCore: false,
+            singboxVersionOverride: new Version(1, 14, 11));
+
+        await validator.Success.Should().BeTrue().Because(string.Join("; ", validator.Errors));
+
+        var result = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
+        await result.Success.Should().BeTrue().Because($"ret msg: {result.Msg}");
+        var cfg = JsonUtils.Deserialize<SingboxConfig>(result.Data!.ToString())!;
+        var rules = cfg.route.rules;
+
+        var antiLoopIdx = rules.FindIndex(r => r.action == "reject" && r.method == "drop" && r.ip_cidr?.Count > 0);
+        var icmpIdx = rules.FindIndex(r => r.network != null && r.network.Contains("icmp"));
+        var firstBypassIdx = rules.FindIndex(r => r.action == "bypass");
+        var secondBypassIdx = rules.FindLastIndex(r => r.action == "bypass");
+        var sniffIdx = rules.FindIndex(r => r.action == "sniff");
+        var dnsHijackIdx = rules.FindIndex(r => r.action == "hijack-dns" && r.process_path == null);
+        var directModeIdx = rules.FindIndex(r => r.clash_mode == nameof(ERuleMode.Direct));
+        var globalModeIdx = rules.FindIndex(r => r.clash_mode == nameof(ERuleMode.Global));
+        var udp443RejectIdx = rules.FindIndex(r =>
+            r.action == "reject"
+            && r.network != null && r.network.Contains("udp")
+            && r.port != null && r.port.Contains(443));
+
+        await (antiLoopIdx >= 0 && icmpIdx > antiLoopIdx).Should().BeTrue();
+        await (firstBypassIdx > icmpIdx).Should().BeTrue();
+        await (secondBypassIdx > firstBypassIdx).Should().BeTrue();
+        await (sniffIdx > secondBypassIdx).Should().BeTrue();
+        await (dnsHijackIdx > sniffIdx).Should().BeTrue();
+        await (directModeIdx > dnsHijackIdx && globalModeIdx > directModeIdx).Should().BeTrue();
+        await (udp443RejectIdx > globalModeIdx).Should().BeTrue();
+
+        var r1 = rules[firstBypassIdx];
+        await r1.inbound!.SequenceEqual(["tun"]).Should().BeTrue();
+        await r1.clash_mode.Should().BeEqualTo(nameof(ERuleMode.Rule));
+        await r1.outbound.Should().BeNull();
+        await r1.source_ip_cidr!.SequenceEqual(["192.168.1.50/32"]).Should().BeTrue();
+        await r1.ip_cidr!.SequenceEqual(["192.0.2.0/24", "2001:db8:123::/48"]).Should().BeTrue();
+        await r1.port!.SequenceEqual([30000]).Should().BeTrue();
+
+        var r2 = rules[secondBypassIdx];
+        await r2.inbound!.SequenceEqual(["tun"]).Should().BeTrue();
+        await r2.clash_mode.Should().BeEqualTo(nameof(ERuleMode.Rule));
+        await r2.outbound.Should().BeEqualTo(Global.DirectTag);
+        await r2.port_range!.SequenceEqual(["27000:27010"]).Should().BeTrue();
+
+        // Port 53 in pre-match bypass must be rejected when DNS hijack is active
+        config.TunModeItem.PreMatchBypassRules =
+        [
+            new TunPreMatchBypassItem
+            {
+                Enabled = true,
+                Network = ["udp"],
+                IpCidr = ["192.0.2.0/24"],
+                Port = [53],
+            }
+        ];
+        var dns53Validator = NodeValidatorResult.Empty();
+        _ = LinuxTunValidator.ValidateAndBuildSnapshot(baseCtx, dns53Validator, hasIndependentPreCore: false);
+        await dns53Validator.Success.Should().BeFalse();
+
+        // UDP 443 in pre-match bypass emits shadow warning when routing blocks UDP 443
+        config.TunModeItem.PreMatchBypassRules =
+        [
+            new TunPreMatchBypassItem
+            {
+                Enabled = true,
+                Network = ["udp"],
+                IpCidr = ["192.0.2.0/24"],
+                Port = [443],
+            }
+        ];
+        var udp443Validator = NodeValidatorResult.Empty();
+        _ = LinuxTunValidator.ValidateAndBuildSnapshot(baseCtx, udp443Validator, hasIndependentPreCore: false);
+        await udp443Validator.Success.Should().BeTrue();
+        await udp443Validator.Warnings.Should().NotBeEmpty();
+    }
 }

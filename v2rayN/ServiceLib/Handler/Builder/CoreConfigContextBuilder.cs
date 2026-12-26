@@ -179,8 +179,17 @@ public class CoreConfigContextBuilder
         var preResult = await BuildPreSocksIfNeeded(mainResult.Context);
         if (preResult is null)
         {
-            return new CoreConfigContextBuilderAllResult(mainResult, null);
+            var validatedContext = LinuxTunValidator.ValidateAndBuildSnapshot(
+                mainResult.Context,
+                mainResult.ValidatorResult,
+                hasIndependentPreCore: false);
+            return new CoreConfigContextBuilderAllResult(mainResult with { Context = validatedContext }, null);
         }
+
+        _ = LinuxTunValidator.ValidateAndBuildSnapshot(
+            mainResult.Context,
+            mainResult.ValidatorResult,
+            hasIndependentPreCore: true);
 
         var resolvedMainResult = mainResult with
         {
@@ -206,6 +215,16 @@ public class CoreConfigContextBuilder
             };
         }
         return new CoreConfigContextBuilderAllResult(resolvedMainResult, preResult);
+    }
+
+    /// <summary>
+    ///     Builds the client export context using the exact same pre-socks resolution and Linux TUN
+    ///     validation rules as runtime launch so exported configs match actual runtime configs.
+    /// </summary>
+    public static async Task<CoreConfigContextBuilderResult> BuildForClientExport(Config config, ProfileItem node)
+    {
+        var allResult = await BuildAll(config, node);
+        return new CoreConfigContextBuilderResult(allResult.MainResult.Context, allResult.CombinedValidatorResult);
     }
 
     /// <summary>

@@ -48,6 +48,10 @@ public partial class CoreConfigSingboxService
         // Convert route and DNS geosite/geoip fields (including nested logical rules) to rule_set.
         ConvertRules(_coreConfig.route.rules, ruleSets);
         ConvertRules(_coreConfig.dns?.rules, ruleSets);
+        foreach (var inbound in _coreConfig.inbounds.Where(i => i.type == "tun"))
+        {
+            AddRuleSets(ruleSets, inbound.route_exclude_address_set);
+        }
 
         //load custom ruleset file
         List<Ruleset4Sbox> customRulesets = [];
@@ -55,19 +59,23 @@ public partial class CoreConfigSingboxService
         var routing = context.RoutingItem;
         if (routing.CustomRulesetPath4Singbox.IsNotEmpty())
         {
-            var result = EmbedUtils.LoadResource(routing.CustomRulesetPath4Singbox);
+            var result = File.Exists(routing.CustomRulesetPath4Singbox)
+                ? File.ReadAllText(routing.CustomRulesetPath4Singbox)
+                : EmbedUtils.LoadResource(routing.CustomRulesetPath4Singbox);
             if (result.IsNotEmpty())
             {
                 customRulesets = (JsonUtils.Deserialize<List<Ruleset4Sbox>>(result) ?? [])
                     .Where(t => t.tag != null)
                     .Where(t => t.type != null)
-                    .Where(t => t.format != null)
+                    .Where(t => string.Equals(t.type, "inline", StringComparison.OrdinalIgnoreCase)
+                        ? t.rules is { Count: > 0 }
+                        : t.format != null)
                     .ToList();
             }
         }
 
         //Local srs files address
-        var localSrss = Utils.GetBinPath("srss");
+        var localSrss = context.LinuxTunOptions?.LocalSrssDir ?? Utils.GetBinPath("srss");
 
         //Add ruleset srs
         _coreConfig.route.rule_set = [];

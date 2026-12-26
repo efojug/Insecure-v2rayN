@@ -1,0 +1,99 @@
+using System.Globalization;
+
+namespace ServiceLib.Common;
+
+public static class LinuxAutoRedirectTexts
+{
+    private static bool IsZh =>
+        CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase);
+
+    public static string TbTunAutoRedirect =>
+        IsZh ? "Linux 自动透明重定向 (auto_redirect)" : "Linux Auto Redirect (auto_redirect)";
+
+    public static string TbTunAutoRedirectTip =>
+        IsZh ? "使用 nftables 自动重定向流量（仅 sing-box 主核心且开启 AutoRoute 时生效）"
+             : "Redirect traffic via nftables (effective only on Linux with sing-box main core and AutoRoute enabled)";
+
+    public static string TbTunIncludeInterface =>
+        IsZh ? "接管网卡列表 (include_interface)" : "Include Interfaces (include_interface)";
+
+    public static string TbTunIncludeInterfaceTip =>
+        IsZh ? "区分大小写，逗号分隔；同时接管本机与网桥可填 lo,br0，留空不限制接口"
+             : "Case-sensitive, comma-separated (e.g. lo,br0 to cover host + bridge; leave empty for no filter)";
+
+    public static string TbTunIncludeMacAddress =>
+        IsZh ? "接管源 MAC (include_mac_address)" : "Include Source MACs (include_mac_address)";
+
+    public static string TbTunIncludeMacAddressTip =>
+        IsZh ? "6 字节单播 MAC，逗号分隔（需 sing-box ≥ 1.14）；留空则不按 MAC 限制"
+             : "6-byte unicast MACs, comma-separated (requires sing-box >= 1.14; leave empty for no MAC filter)";
+
+    public static string TbTunRouteExcludeAddressSet =>
+        IsZh ? "排除 IP 规则集 (route_exclude_address_set)" : "Exclude IP Rule-Sets (route_exclude_address_set)";
+
+    public static string TbTunRouteExcludeAddressSetTip =>
+        IsZh ? "仅填本地 srss 或自定义规则集中已定义的纯 IP 规则集 tag（内核 nftables 直接放行）"
+             : "Tags of verified local/inline IP-only rule-sets bypassed directly in kernel nftables";
+
+    public static string TbTunPreMatchBypass =>
+        IsZh ? "预匹配内核直通 (action=bypass)" : "Pre-Match Kernel Bypass (action=bypass)";
+
+    public static string TbTunPreMatchBypassTip =>
+        IsZh ? "每行一条，仅 Rule 模式生效：协议(udp/tcp)|目标CIDR|端口或范围[|src=源CIDR][|direct]，例：udp|198.51.100.0/24|27000-27100"
+             : "One per line (Rule mode): proto(udp/tcp)|dst_cidrs|ports[|src=src_cidrs][|direct], e.g. udp|198.51.100.0/24|27000-27100";
+
+    public static string TbTunBridgeNotifySocket =>
+        IsZh ? "网桥联动 Unix Socket" : "Bridge Notify Unix Socket";
+
+    public static string TbTunBridgeNotifySocketTip =>
+        IsZh ? "可选，启停时通知外部网桥服务撤销/复核选流（默认 /run/v2rayn-bridge/notify.sock，无监听自动忽略）"
+             : "Optional Unix socket to notify external bridge daemon on core stop/start (default /run/v2rayn-bridge/notify.sock)";
+
+    public static string MsgAutoRedirectRequiresAutoRoute =>
+        IsZh ? "启用 Linux auto_redirect 时必须同时开启 AutoRoute。"
+             : "AutoRoute must be enabled when Linux auto_redirect is turned on.";
+
+    public static string MsgAutoRedirectSkippedPreCore =>
+        IsZh ? "当前连接启用了独立前置核心或主核心非 sing-box 生成配置，Linux auto_redirect 未生效。"
+             : "Linux auto_redirect was skipped because an independent pre-socks core is active or the main core is not generated sing-box.";
+
+    public static string MsgAutoRedirectFullTemplateWarning =>
+        IsZh ? "已启用完整 TUN 配置模板，模板主体将替代自动生成的 TUN/路由字段，请检查最终配置 JSON 是否包含所需的 auto_redirect 设置。"
+             : "A non-empty Full TUN Config Template is enabled and replaces generated TUN/route fields; please verify auto_redirect in the final JSON.";
+
+    public static string MsgAutoRedirectRoutingMarkConflict(string source) =>
+        IsZh ? $"Linux auto_redirect 与自定义标记 ({source}) 存在冲突，已中止更新并保留原运行实例。"
+             : $"Linux auto_redirect conflicts with custom mark setting ({source}); configuration update aborted.";
+
+    public static string MsgInvalidIncludeInterface(string value) =>
+        IsZh ? $"无效的 Linux 网卡名称: '{value}'（需为 1-15 字节合法接口名，不含空格、'/' 或 ':'）。"
+             : $"Invalid Linux interface name: '{value}' (must be 1-15 bytes without whitespace, '/', or ':').";
+
+    public static string MsgInvalidIncludeMacAddress(string value) =>
+        IsZh ? $"无效的源 MAC 地址: '{value}'（需为 6 字节单播 MAC，如 02:00:00:00:00:01）。"
+             : $"Invalid source MAC address: '{value}' (must be a 6-byte unicast MAC such as 02:00:00:00:00:01).";
+
+    public static string MsgSingboxVersionTooOldForMac(string detectedVersion) =>
+        IsZh ? $"include_mac_address 需要 sing-box 1.14 及以上版本（当前检测到 {detectedVersion}）。"
+             : $"include_mac_address requires sing-box >= 1.14 (detected {detectedVersion}).";
+
+    public static string MsgSingboxVersionUnknownForMac =>
+        IsZh ? "未能解析当前 sing-box 版本号，请确认内核版本 ≥ 1.14 以支持 include_mac_address。"
+             : "Could not parse installed sing-box version; ensure sing-box >= 1.14 for include_mac_address.";
+
+    public static string MsgInvalidRouteExcludeAddressSet(string tag, string reason) =>
+        IsZh ? $"无效的 TUN 排除 IP 规则集 '{tag}'：{reason}"
+             : $"Invalid TUN exclude IP rule-set '{tag}': {reason}";
+
+    public static string MsgInvalidPreMatchBypassRule(string detail) =>
+        IsZh ? $"预匹配内核直通 (action=bypass) 配置无效：{detail}"
+             : $"Invalid pre-match bypass rule: {detail}";
+
+    public static string MsgPreMatchBypassShadowsRuleWarning(string detail) =>
+        IsZh ? $"预匹配内核直通规则位于通用嗅探与常规路由之前，可能覆盖现有规则：{detail}"
+             : $"Pre-match bypass rule precedes generic sniff and user rules and may override: {detail}";
+
+    public static string MsgInvalidBridgeNotifySocketPath(string path) =>
+        IsZh ? $"无效的网桥通知 Unix Socket 路径 '{path}'（必须是以 '/' 开头的绝对路径且长度不超过 100 字节）。"
+             : $"Invalid bridge notify Unix socket path '{path}' (must be an absolute path starting with '/' and <= 100 bytes).";
+}

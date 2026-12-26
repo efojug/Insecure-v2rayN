@@ -110,6 +110,18 @@ public partial class CoreConfigSingboxService
                         method = rejectMethod,
                     });
                 }
+
+                if (context.LinuxTunOptions?.PreMatchBypassRules is { Count: > 0 } preMatchBypassRules)
+                {
+                    foreach (var bypassRule in preMatchBypassRules)
+                    {
+                        var cloned = JsonUtils.DeepCopy(bypassRule);
+                        if (cloned is not null)
+                        {
+                            _coreConfig.route.rules.Add(cloned);
+                        }
+                    }
+                }
             }
 
             var disableDnsHijack = string.Equals(_config.TunModeItem.DnsMode, "disabled", StringComparison.OrdinalIgnoreCase);

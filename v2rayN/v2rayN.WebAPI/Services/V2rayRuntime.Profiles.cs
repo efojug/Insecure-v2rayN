@@ -435,7 +435,7 @@ public sealed partial class V2rayRuntime
         {
             foreach (var item in items)
             {
-                var (context, validation) = await CoreConfigContextBuilder.Build(Config, item);
+                var (context, validation) = await CoreConfigContextBuilder.BuildForClientExport(Config, item);
                 if (validation.Success)
                 {
                     var generated = await CoreConfigHandler.GenerateClientConfig(context, null);

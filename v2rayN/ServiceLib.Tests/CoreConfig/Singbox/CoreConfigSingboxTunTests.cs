@@ -208,4 +208,249 @@ public class CoreConfigSingboxTunTests : CoreConfigSingboxServiceTestsBase
                 $"'{address}' must leave room for the peer address the system stack derives");
         }
     }
+
+    [Test]
+    public async Task GenerateClientConfigContent_LinuxAutoRedirectEnabled_ShouldEmitSingleDualStackTunWithInterfacesAndMacs()
+    {
+        var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        config.TunModeItem.EnableTun = true;
+        config.TunModeItem.AutoRoute = true;
+        config.TunModeItem.AutoRedirect = true;
+        config.TunModeItem.Stack = "system";
+        config.TunModeItem.Mtu = 1500;
+        config.TunModeItem.DnsMode = "hijack";
+        config.TunModeItem.EnableIPv6Address = true;
+        config.TunModeItem.IncludeInterface = [" lo ", "br0", "lo"];
+        config.TunModeItem.IncludeMacAddress = ["02-00-00-00-00-01", "02:00:00:00:00:01"];
+        config.TunModeItem.RouteExcludeAddress = ["192.168.1.0/24", "fe80::/10"];
+        CoreConfigTestFactory.BindAppManagerConfig(config);
+
+        var node = CoreConfigTestFactory.CreateVmessNode(ECoreType.sing_box);
+        var baseContext = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+        {
+            IsLinux = true,
+            IsWindows = false,
+            IsMacOS = false,
+            IsTunEnabled = true,
+        };
+        var validator = NodeValidatorResult.Empty();
+        var context = LinuxTunValidator.ValidateAndBuildSnapshot(
+            baseContext,
+            validator,
+            hasIndependentPreCore: false,
+            singboxVersionOverride: new Version(1, 14, 11));
+
+        await validator.Success.Should().BeTrue();
+        await context.LinuxTunOptions.Should().NotBeNull();
+
+        var result = new CoreConfigSingboxService(context).GenerateClientConfigContent();
+        await result.Success.Should().BeTrue().Because($"ret msg: {result.Msg}");
+
+        var cfg = JsonUtils.Deserialize<SingboxConfig>(result.Data!.ToString())!;
+        await cfg.inbounds.Count(i => i.type == "tun").Should().BeEqualTo(1);
+        await cfg.inbounds.Should().Contain(i => i.type == nameof(EInboundProtocol.mixed));
+
+        var tun = cfg.inbounds.Single(i => i.type == "tun");
+        await tun.interface_name.Should().BeEqualTo("singbox_tun");
+        await tun.auto_route.Should().BeEqualTo(true);
+        await tun.auto_redirect.Should().BeEqualTo(true);
+        await tun.address!.Count.Should().BeEqualTo(2);
+        await tun.include_interface!.SequenceEqual(["lo", "br0"]).Should().BeTrue();
+        await tun.include_mac_address!.SequenceEqual(["02:00:00:00:00:01"]).Should().BeTrue();
+        await cfg.route.auto_detect_interface.Should().BeEqualTo(true);
+        await cfg.outbounds.Should().Contain(o => o.tag == Global.ProxyTag);
+    }
+
+    [Test]
+    public async Task GenerateClientConfigContent_LinuxAutoRedirectWithEmptyMacList_ShouldOmitMacFilter()
+    {
+        var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        config.TunModeItem.EnableTun = true;
+        config.TunModeItem.AutoRoute = true;
+        config.TunModeItem.AutoRedirect = true;
+        config.TunModeItem.IncludeInterface = ["lo", "br0"];
+        config.TunModeItem.IncludeMacAddress = [];
+        CoreConfigTestFactory.BindAppManagerConfig(config);
+
+        var node = CoreConfigTestFactory.CreateVmessNode(ECoreType.sing_box);
+        var baseContext = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+        {
+            IsLinux = true,
+            IsWindows = false,
+            IsMacOS = false,
+            IsTunEnabled = true,
+        };
+        var validator = NodeValidatorResult.Empty();
+        var context = LinuxTunValidator.ValidateAndBuildSnapshot(
+            baseContext,
+            validator,
+            hasIndependentPreCore: false,
+            singboxVersionOverride: new Version(1, 13, 9));
+
+        await validator.Success.Should().BeTrue();
+        var result = new CoreConfigSingboxService(context).GenerateClientConfigContent();
+        await result.Success.Should().BeTrue();
+        var json = result.Data!.ToString()!;
+        await json.Should().Contain("\"auto_redirect\": true");
+        await json.Should().NotContain("\"include_mac_address\"");
+    }
+
+    [Test]
+    public async Task GenerateClientConfigContent_AutoRedirectGuards_DefaultOffNonLinuxNonTunAndPreCore_ShouldNotEmitAutoRedirect()
+    {
+        var node = CoreConfigTestFactory.CreateVmessNode(ECoreType.sing_box);
+
+        // 1. Default off on Linux
+        var cfgDefault = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        cfgDefault.TunModeItem.EnableTun = true;
+        CoreConfigTestFactory.BindAppManagerConfig(cfgDefault);
+        var v1 = NodeValidatorResult.Empty();
+        var ctxDefault = LinuxTunValidator.ValidateAndBuildSnapshot(
+            CoreConfigTestFactory.CreateContext(cfgDefault, node, ECoreType.sing_box) with { IsLinux = true, IsWindows = false, IsTunEnabled = true },
+            v1,
+            hasIndependentPreCore: false);
+        await ctxDefault.LinuxTunOptions.Should().BeNull();
+        var jsonDefault = new CoreConfigSingboxService(ctxDefault).GenerateClientConfigContent().Data!.ToString()!;
+        await jsonDefault.Should().NotContain("\"auto_redirect\"");
+
+        // 2. Non-Linux (Windows) with AutoRedirect=true
+        var cfgWin = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        cfgWin.TunModeItem.EnableTun = true;
+        cfgWin.TunModeItem.AutoRedirect = true;
+        cfgWin.TunModeItem.IncludeInterface = ["lo", "br0"];
+        CoreConfigTestFactory.BindAppManagerConfig(cfgWin);
+        var v2 = NodeValidatorResult.Empty();
+        var ctxWin = LinuxTunValidator.ValidateAndBuildSnapshot(
+            CoreConfigTestFactory.CreateContext(cfgWin, node, ECoreType.sing_box) with { IsLinux = false, IsWindows = true, IsTunEnabled = true },
+            v2,
+            hasIndependentPreCore: false);
+        await ctxWin.LinuxTunOptions.Should().BeNull();
+        var jsonWin = new CoreConfigSingboxService(ctxWin).GenerateClientConfigContent().Data!.ToString()!;
+        await jsonWin.Should().NotContain("\"auto_redirect\"");
+
+        // 3. Non-TUN on Linux with AutoRedirect=true
+        var cfgNoTun = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        cfgNoTun.TunModeItem.EnableTun = false;
+        cfgNoTun.TunModeItem.AutoRedirect = true;
+        var v3 = NodeValidatorResult.Empty();
+        var ctxNoTun = LinuxTunValidator.ValidateAndBuildSnapshot(
+            CoreConfigTestFactory.CreateContext(cfgNoTun, node, ECoreType.sing_box) with { IsLinux = true, IsWindows = false, IsTunEnabled = false },
+            v3,
+            hasIndependentPreCore: false);
+        await ctxNoTun.LinuxTunOptions.Should().BeNull();
+
+        // 4. Independent pre-socks core active (e.g. Xray main core + sing-box TUN helper)
+        var v4 = NodeValidatorResult.Empty();
+        var ctxPre = LinuxTunValidator.ValidateAndBuildSnapshot(
+            CoreConfigTestFactory.CreateContext(cfgWin, node, ECoreType.sing_box) with { IsLinux = true, IsWindows = false, IsTunEnabled = true },
+            v4,
+            hasIndependentPreCore: true);
+        await ctxPre.LinuxTunOptions.Should().BeNull();
+        await v4.Warnings.Should().NotBeEmpty();
+    }
+
+    [Test]
+    [Arguments(false, "lo,br0", "02:00:00:00:00:01", "1.14.11")] // auto_route disabled
+    [Arguments(true, "lo,br0", "01:00:5e:00:00:01", "1.14.11")]  // multicast MAC
+    [Arguments(true, "lo,br0", "ff:ff:ff:ff:ff:ff", "1.14.11")]  // broadcast MAC
+    [Arguments(true, "lo,br0", "00:00:00:00:00:00", "1.14.11")]  // all-zero MAC
+    [Arguments(true, "lo,br0", "02:00:00:01", "1.14.11")]        // short MAC
+    [Arguments(true, "lo,br0", "02:00:00:00:00:01", "1.13.9")]   // sing-box < 1.14 with MAC filter
+    [Arguments(true, "bad/if0", "", "1.14.11")]                  // invalid Linux interface name
+    public async Task ValidateAndBuildSnapshot_InvalidAutoRedirectSettings_ShouldReportErrorAndKeepSnapshotNull(
+        bool autoRoute,
+        string interfacesCsv,
+        string macsCsv,
+        string singboxVer)
+    {
+        var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        config.TunModeItem.EnableTun = true;
+        config.TunModeItem.AutoRoute = autoRoute;
+        config.TunModeItem.AutoRedirect = true;
+        config.TunModeItem.IncludeInterface = LinuxTunValidator.SplitTokens(interfacesCsv);
+        config.TunModeItem.IncludeMacAddress = LinuxTunValidator.SplitTokens(macsCsv);
+
+        var node = CoreConfigTestFactory.CreateVmessNode(ECoreType.sing_box);
+        var baseContext = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+        {
+            IsLinux = true,
+            IsWindows = false,
+            IsMacOS = false,
+            IsTunEnabled = true,
+        };
+        var validator = NodeValidatorResult.Empty();
+        var updated = LinuxTunValidator.ValidateAndBuildSnapshot(
+            baseContext,
+            validator,
+            hasIndependentPreCore: false,
+            singboxVersionOverride: Version.Parse(singboxVer));
+
+        await validator.Success.Should().BeFalse();
+        await updated.LinuxTunOptions.Should().BeNull();
+    }
+
+    [Test]
+    public async Task GenerateClientConfigContent_LinuxAutoRedirectWithFullTunTemplateAndMarkConflict_ShouldRespectTemplateAndBlockConflicts()
+    {
+        var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        config.TunModeItem.EnableTun = true;
+        config.TunModeItem.AutoRoute = true;
+        config.TunModeItem.AutoRedirect = true;
+        config.TunModeItem.IncludeInterface = ["lo", "br0"];
+        CoreConfigTestFactory.BindAppManagerConfig(config);
+
+        var node = CoreConfigTestFactory.CreateVmessNode(ECoreType.sing_box);
+
+        // 1. Non-empty Full TUN template without mark conflict -> respected with warning
+        var tplContext = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+        {
+            IsLinux = true,
+            IsWindows = false,
+            IsTunEnabled = true,
+            FullConfigTemplate = new FullConfigTemplateItem
+            {
+                Enabled = true,
+                TunConfig = """{"inbounds":[{"type":"tun","tag":"custom_tpl_tun"}],"outbounds":[],"route":{"rules":[]}}""",
+            },
+        };
+        var tplValidator = NodeValidatorResult.Empty();
+        var resolvedTplCtx = LinuxTunValidator.ValidateAndBuildSnapshot(tplContext, tplValidator, hasIndependentPreCore: false);
+        await tplValidator.Success.Should().BeTrue();
+        await tplValidator.Warnings.Should().NotBeEmpty();
+        await resolvedTplCtx.LinuxTunOptions.Should().BeNull();
+
+        var tplResult = new CoreConfigSingboxService(resolvedTplCtx).GenerateClientConfigContent();
+        await tplResult.Success.Should().BeTrue();
+        var tplJson = tplResult.Data!.ToString()!;
+        await tplJson.Should().Contain("\"custom_tpl_tun\"");
+        await tplJson.Should().NotContain("\"auto_redirect\"");
+
+        // 2. Conflict with route.default_mark in template -> hard error
+        var markTplContext = tplContext with
+        {
+            FullConfigTemplate = new FullConfigTemplateItem
+            {
+                Enabled = true,
+                TunConfig = """{"inbounds":[{"type":"tun","tag":"tun"}],"outbounds":[],"route":{"default_mark":666,"rules":[]}}""",
+            },
+        };
+        var markTplValidator = NodeValidatorResult.Empty();
+        _ = LinuxTunValidator.ValidateAndBuildSnapshot(markTplContext, markTplValidator, hasIndependentPreCore: false);
+        await markTplValidator.Success.Should().BeFalse();
+
+        // 3. Conflict with outbound routing_mark in custom outbound -> hard error
+        var customOutboundCtx = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+        {
+            IsLinux = true,
+            IsWindows = false,
+            IsTunEnabled = true,
+            CustomOutboundContent = new Dictionary<string, string>
+            {
+                ["custom-1"] = """{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":1080,"routing_mark":255}""",
+            },
+        };
+        var customMarkValidator = NodeValidatorResult.Empty();
+        _ = LinuxTunValidator.ValidateAndBuildSnapshot(customOutboundCtx, customMarkValidator, hasIndependentPreCore: false);
+        await customMarkValidator.Success.Should().BeFalse();
+    }
 }

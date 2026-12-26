@@ -137,6 +137,12 @@ public partial class OptionSettingWindow : WindowBase<OptionSettingViewModel>
             this.Bind(ViewModel, vm => vm.TunRouteExcludeAddress, v => v.txtRouteExcludeAddress.Text).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunIPv4Address, v => v.cmbIpv4Address.SelectedValue).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunIPv6Address, v => v.cmbIpv6Address.SelectedValue).DisposeWith(disposables);
+            this.Bind(ViewModel, vm => vm.TunAutoRedirect, v => v.togTunAutoRedirect.IsChecked).DisposeWith(disposables);
+            this.Bind(ViewModel, vm => vm.TunIncludeInterface, v => v.txtTunIncludeInterface.Text).DisposeWith(disposables);
+            this.Bind(ViewModel, vm => vm.TunIncludeMacAddress, v => v.txtTunIncludeMacAddress.Text).DisposeWith(disposables);
+            this.Bind(ViewModel, vm => vm.TunRouteExcludeAddressSet, v => v.txtTunRouteExcludeAddressSet.Text).DisposeWith(disposables);
+            this.Bind(ViewModel, vm => vm.TunPreMatchBypass, v => v.txtTunPreMatchBypass.Text).DisposeWith(disposables);
+            this.Bind(ViewModel, vm => vm.TunBridgeNotifySocketPath, v => v.txtTunBridgeNotifySocket.Text).DisposeWith(disposables);
 
             this.Bind(ViewModel, vm => vm.CoreType1, v => v.cmbCoreType1.SelectedValue).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.CoreType2, v => v.cmbCoreType2.SelectedValue).DisposeWith(disposables);

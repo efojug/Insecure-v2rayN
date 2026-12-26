@@ -39,6 +39,7 @@ public class Route4Sbox
 {
     public Rule4Sbox? default_domain_resolver { get; set; } // or string
     public bool? auto_detect_interface { get; set; }
+    public int? default_mark { get; set; }
     public List<Rule4Sbox> rules { get; set; }
     public List<Ruleset4Sbox>? rule_set { get; set; }
     public string? final { get; set; }
@@ -117,6 +118,10 @@ public class Inbound4Sbox
     public string? dns_mode { get; set; }
     public List<User4Sbox> users { get; set; }
     public List<string>? route_exclude_address { get; set; }
+    public bool? auto_redirect { get; set; }
+    public List<string>? include_interface { get; set; }
+    public List<string>? include_mac_address { get; set; }
+    public List<string>? route_exclude_address_set { get; set; }
 }
 
 public class User4Sbox
@@ -328,6 +333,7 @@ public class Ruleset4Sbox
     public string? url { get; set; }
     public string? http_client { get; set; }
     public string? update_interval { get; set; }
+    public List<Rule4Sbox>? rules { get; set; }
 }
 
 public class HttpClient4Sbox : BaseServer4Sbox;
