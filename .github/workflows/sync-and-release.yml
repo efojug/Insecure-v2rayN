@@ -42,6 +42,7 @@ jobs:
       release_tag: ${{ steps.check-release.outputs.release_tag }}
       release_version: ${{ steps.check-release.outputs.release_version }}
       is_prerelease: ${{ steps.check-release.outputs.is_prerelease }}
+      build_stamp: ${{ steps.check-release.outputs.build_stamp }}
     steps:
       - name: Disable upstream multi-arch workflows & cancel unrelated runs
         shell: bash
@@ -187,6 +188,7 @@ jobs:
               echo "release_tag="
               echo "release_version="
               echo "is_prerelease=false"
+              echo "build_stamp="
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -222,7 +224,7 @@ jobs:
              echo "${ASSETS}" | grep -qx "v2rayN-windows-64.exe" && \
              echo "${ASSETS}" | grep -qx "v2rayN-windows-64.zip" && \
              echo "${ASSETS}" | grep -qx "v2rayN-linux-64.zip" && \
-             echo "${REL_BODY}" | grep -q "auto_redirect"; then
+             echo "${REL_BODY}" | grep -q "构建短哈希"; then
             RELEASE_COMPLETE="true"
           else
             RELEASE_COMPLETE="false"
@@ -264,6 +266,7 @@ jobs:
           echo "Target tag: ${TARGET_TAG}, Versioned complete: ${RELEASE_COMPLETE}, Snapshot complete (${SYNCED_SHA:0:8}): ${SNAPSHOT_COMPLETE}"
           echo "Should build: ${SHOULD_RELEASE} (versioned=${SHOULD_PUBLISH_VERSIONED}, snapshot=${SHOULD_PUBLISH_SNAPSHOT})"
 
+          BUILD_STAMP=$(date -u +"%Y%m%d%H%M%S")
           {
             echo "should_release=${SHOULD_RELEASE}"
             echo "should_publish_versioned=${SHOULD_PUBLISH_VERSIONED}"
@@ -271,6 +274,7 @@ jobs:
             echo "release_tag=${TARGET_TAG}"
             echo "release_version=${RELEASE_VERSION}"
             echo "is_prerelease=${IS_PRERELEASE}"
+            echo "build_stamp=${BUILD_STAMP}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Auto-close previous failure Issue when sync succeeds without needing release
@@ -427,10 +431,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ needs.sync.outputs.release_version }}
+          SYNCED_SHA: ${{ needs.sync.outputs.synced_sha }}
+          SourceRevisionId: ${{ needs.sync.outputs.synced_sha }}
           DOTNET_CLI_TELEMETRY_OPTOUT: '1'
           DOTNET_NOLOGO: '1'
         run: |
           $ErrorActionPreference = 'Stop'
+          $winScript = Join-Path $env:GITHUB_WORKSPACE 'scripts/package-windows.ps1'
+          $content = Get-Content -LiteralPath $winScript -Raw
+          $content = $content.Replace(
+            '<MajorUpgrade Schedule="afterInstallInitialize"',
+            '<MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"'
+          )
+          $bundleVer = "{{VERSION}}.$($env:GITHUB_RUN_NUMBER)"
+          $content = $content.Replace(
+            '<Bundle Name="{{NAME}}" Manufacturer="2dust" Version="{{VERSION}}"',
+            "<Bundle Name=`"{{NAME}}`" Manufacturer=`"2dust`" Version=`"$bundleVer`""
+          )
+          if ($content -notlike '*AllowSameVersionUpgrades="yes"*' -or $content -notlike "*Version=`"$bundleVer`"*") {
+            throw 'Failed to patch WiX MajorUpgrade / Bundle version in scripts/package-windows.ps1'
+          }
+          Set-Content -LiteralPath $winScript -Value $content -Encoding UTF8
+
           $options = @{
             Arch = 'x64'
             Flavor = 'all'
@@ -438,7 +460,7 @@ jobs:
           if ($env:RELEASE_VERSION -match '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
             $options.Version = $env:RELEASE_VERSION
           }
-          & (Join-Path $env:GITHUB_WORKSPACE 'scripts/package-windows.ps1') @options
+          & $winScript @options
           if (-not $?) { throw 'Windows x64 EXE installer packaging failed.' }
 
       - name: Upload Windows x64 EXE installers
@@ -528,6 +550,10 @@ jobs:
     container: debian:13
     env:
       RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.sync.outputs.release_version }}
+      BUILD_STAMP: ${{ needs.sync.outputs.build_stamp }}
+      SYNCED_SHA: ${{ needs.sync.outputs.synced_sha }}
+      SourceRevisionId: ${{ needs.sync.outputs.synced_sha }}
     steps:
       - name: Prepare Debian build tools
         shell: bash
@@ -551,8 +577,10 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory '*'
+          DEB_VERSION="${RELEASE_VERSION}+${BUILD_STAMP}.${SYNCED_SHA:0:8}"
+          git tag | xargs -r git tag -d || true
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            tag -a -f "${RELEASE_TAG}" -m "${RELEASE_TAG}" HEAD
+            tag -a -f "${DEB_VERSION}" -m "${DEB_VERSION}" HEAD
           # x64 仅需官方 nuget.org 源，跳过上游脚本中针对 ppc64le/riscv64/loong64 的第三方 nupkg 下载与 arm64 交叉库
           sed -i 's/download_nuget_packages || die.*/NUGET_CACHE_DIR="$(mktemp -d)"/' scripts/package-debian.sh
           sed -i 's/x86_64)  foreign_arch="arm64" ;;/x86_64)  foreign_arch="" ;;/' scripts/package-debian.sh
@@ -563,6 +591,7 @@ jobs:
           rsync -av "$HOME/debbuild/" "$GITHUB_WORKSPACE/dist/deb/"
           find "$GITHUB_WORKSPACE/dist/deb" -name "v2rayn_*_amd64.deb" \
             -exec mv {} "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb" \;
+          dpkg-deb -I "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb"
           ls -lh "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb"
 
       - name: Upload Linux x64 DEB package
@@ -580,6 +609,10 @@ jobs:
     container: registry.access.redhat.com/ubi10/ubi
     env:
       RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.sync.outputs.release_version }}
+      BUILD_STAMP: ${{ needs.sync.outputs.build_stamp }}
+      SYNCED_SHA: ${{ needs.sync.outputs.synced_sha }}
+      SourceRevisionId: ${{ needs.sync.outputs.synced_sha }}
     steps:
       - name: Prepare Red Hat build tools
         shell: bash
@@ -622,10 +655,14 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory '*'
+          RPM_REL_SUFFIX="${BUILD_STAMP}.git${SYNCED_SHA:0:8}"
+          git tag | xargs -r git tag -d || true
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            tag -a -f "${RELEASE_TAG}" -m "${RELEASE_TAG}" HEAD
-          # x64 仅需官方 nuget.org 源，跳过上游脚本中针对 ppc64le/riscv64/loong64 的第三方 nupkg 下载
+            tag -a -f "${RELEASE_VERSION}" -m "${RELEASE_VERSION}" HEAD
+          # x64 仅需官方 nuget.org 源，跳过上游脚本中针对 ppc64le/riscv64/loong64 的第三方 nupkg 下载，并注入单调递增 Release 号
           sed -i 's/download_nuget_packages || die.*/NUGET_CACHE_DIR="$(mktemp -d)"/' scripts/package-rhel.sh
+          sed -i -E "s/^Release:[[:space:]]+1%\{\?dist\}/Release:        1.${RPM_REL_SUFFIX}%{?dist}/" scripts/package-rhel.sh
+          grep -Fq "1.${RPM_REL_SUFFIX}%{?dist}" scripts/package-rhel.sh
           chmod 755 scripts/package-rhel.sh
           ./scripts/package-rhel.sh --buildfrom 3 --arch x64
 
@@ -633,6 +670,7 @@ jobs:
           rsync -av "$HOME/rpmbuild/RPMS/" "$GITHUB_WORKSPACE/dist/rpm/"
           find "$GITHUB_WORKSPACE/dist/rpm" -name "v2rayN-*-1*.x86_64.rpm" \
             -exec mv {} "$GITHUB_WORKSPACE/dist/rpm/v2rayN-linux-rhel-64.rpm" \;
+          rpm -qpi "$GITHUB_WORKSPACE/dist/rpm/v2rayN-linux-rhel-64.rpm"
           ls -lh "$GITHUB_WORKSPACE/dist/rpm/v2rayN-linux-rhel-64.rpm"
 
       - name: Upload Linux x64 RPM package
@@ -702,8 +740,8 @@ jobs:
           - 恢复 **参数设置 -> Core:基础设置 -> 默认跳过证书验证 (\`allowInsecure\`)** 全局开关（适配 \`sing-box\` 内核）
           - 恢复单节点编辑窗口中 **跳过证书验证 (\`allowInsecure\`)** 的三态选项（\`true\` / \`false\` / 留空跟随全局设置）
           - 全面恢复并增强 \`Trojan\`、\`VLESS\`、\`VMess\`（含 Base64 JSON 与标准 URI 格式）、\`Hysteria2\`、\`TUIC\`、\`AnyTLS\` 分享链接/订阅导入导出的 \`allowInsecure\` / \`insecure\` / \`allow_insecure\`（兼容 \`1\` 与 \`true\`）解析
-          - 应用内 **检查更新** 已指向本仓库 \`${GITHUB_REPOSITORY}\`（支持勾选 **Snapshot** 一键更新最新 Actions 构建产物），并移除主界面推广按钮与推广链接
-          - 支持 Linux \`.deb\` / \`.rpm\` 安装版（\`/opt/v2rayN\`）在应用内直接检查本体更新、自动下载对应安装包、弹窗提权安装并自动重启
+          - 应用内 **检查更新** 已指向本仓库 \`${GITHUB_REPOSITORY}\`（支持勾选 **Snapshot** 一键更新最新 Actions 构建产物，主窗口标题栏直接展示当前构建短哈希），并移除主界面推广按钮与推广链接
+          - 支持 Linux \`.deb\` / \`.rpm\` 安装版（\`/opt/v2rayN\`）在应用内直接检查本体更新、自动下载对应安装包、弹窗提权安装并自动重启（\`.deb\` / \`.rpm\` / Windows \`.exe\` 安装包均带递增构建版本号，支持命令行 \`apt\` / \`dnf\` 与安装器直接覆盖升级）
           - 支持 Linux \`sing-box\` 双栈透明网关分流（\`auto_redirect\` / \`include_interface\` / \`include_mac_address\`、静态 IP 规则集内核排除 \`route_exclude_address_set\`、预匹配内核直通 \`action=bypass\` 及外部网桥 Unix Socket 启停联动）
           EOF
           )

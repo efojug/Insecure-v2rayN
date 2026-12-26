@@ -175,6 +175,16 @@ public class GitHubReleaseSourceTests
 
         await UpdateService.IsSameCommitSha("72bd470d", expectedSha).Should().BeTrue();
         await UpdateService.IsSameCommitSha("84c56bfe", expectedSha).Should().BeFalse();
+
+        var shortVer = Utils.GetVersion(false);
+        var fullVer = Utils.GetVersion(true);
+        await shortVer.Should().BeEqualTo($"{Global.AppName}/{Utils.GetVersionInfo()}");
+        var localSha = Utils.GetBuildCommitSha();
+        if (!string.IsNullOrEmpty(localSha))
+        {
+            var shortLocal = localSha.Length > 8 ? localSha[..8] : localSha;
+            await fullVer.Contains($"({shortLocal})", StringComparison.Ordinal).Should().BeTrue();
+        }
     }
 
     private static async Task<string?> GetLatestTag(RouteServer server, List<EGitHubReleaseStage> stages,

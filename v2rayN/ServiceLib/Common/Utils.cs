@@ -927,9 +927,17 @@ public class Utils
     {
         try
         {
-            return blFull
-                ? $"{Global.AppName} - V{GetVersionInfo()} - {RuntimeInformation.ProcessArchitecture}"
-                : $"{Global.AppName}/{GetVersionInfo()}";
+            if (!blFull)
+            {
+                return $"{Global.AppName}/{GetVersionInfo()}";
+            }
+
+            var sha = GetBuildCommitSha();
+            var shortSha = sha.Length > 8 ? sha[..8] : sha;
+            var verDisplay = string.IsNullOrEmpty(shortSha)
+                ? $"V{GetVersionInfo()}"
+                : $"V{GetVersionInfo()} ({shortSha})";
+            return $"{Global.AppName} - {verDisplay} - {RuntimeInformation.ProcessArchitecture}";
         }
         catch (Exception ex)
         {
