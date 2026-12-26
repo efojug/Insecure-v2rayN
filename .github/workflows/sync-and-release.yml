@@ -391,11 +391,23 @@ jobs:
           }
 
       - name: Upload Windows x64 ZIP packages
+        id: upload-win-zip
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: pkg-windows-zip-x64
           path: dist/v2rayN-windows-64*.zip
           compression-level: 0
+          if-no-files-found: error
+
+      - name: Retry Upload Windows x64 ZIP packages on transient timeout
+        if: steps.upload-win-zip.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-windows-zip-x64
+          path: dist/v2rayN-windows-64*.zip
+          compression-level: 0
+          overwrite: true
           if-no-files-found: error
 
   build-windows-exe-x64:
@@ -454,22 +466,44 @@ jobs:
           }
           Set-Content -LiteralPath $winScript -Value $content -Encoding UTF8
 
-          $options = @{
-            Arch = 'x64'
-            Flavor = 'all'
-          }
+          $cliArgs = @('-NoProfile', '-File', $winScript, '-Arch', 'x64', '-Flavor', 'all')
           if ($env:RELEASE_VERSION -match '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
-            $options.Version = $env:RELEASE_VERSION
+            $cliArgs += @('-Version', $env:RELEASE_VERSION)
           }
-          & $winScript @options
-          if (-not $?) { throw 'Windows x64 EXE installer packaging failed.' }
+          $exeBuilt = $false
+          for ($attempt = 1; $attempt -le 3 -and -not $exeBuilt; $attempt++) {
+            Write-Host "Running Windows x64 EXE packaging (attempt $attempt/3)..."
+            if ($attempt -gt 1 -and (Test-Path -LiteralPath 'dist')) {
+              Remove-Item -LiteralPath 'dist' -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            & pwsh @cliArgs
+            if ($LASTEXITCODE -eq 0 -and (Test-Path 'dist/v2rayN-windows-64.exe') -and (Test-Path 'dist/v2rayN-windows-64-desktop.exe')) {
+              $exeBuilt = $true
+              break
+            }
+            Write-Warning "Attempt $attempt failed with exit code $LASTEXITCODE"
+            if ($attempt -lt 3) { Start-Sleep -Seconds (5 * $attempt) }
+          }
+          if (-not $exeBuilt) { throw 'Windows x64 EXE installer packaging failed after 3 attempts.' }
 
       - name: Upload Windows x64 EXE installers
+        id: upload-win-exe
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: pkg-windows-exe-x64
           path: dist/v2rayN-windows-64*.exe
           compression-level: 0
+          if-no-files-found: error
+
+      - name: Retry Upload Windows x64 EXE installers on transient timeout
+        if: steps.upload-win-exe.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-windows-exe-x64
+          path: dist/v2rayN-windows-64*.exe
+          compression-level: 0
+          overwrite: true
           if-no-files-found: error
 
   build-linux-zip-x64:
@@ -538,11 +572,23 @@ jobs:
           7z a -tZip v2rayN-linux-64.zip v2rayN-linux-64 -mx1
 
       - name: Upload Linux x64 ZIP package
+        id: upload-linux-zip
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: pkg-linux-zip-x64
           path: v2rayN-linux-64.zip
           compression-level: 0
+          if-no-files-found: error
+
+      - name: Retry Upload Linux x64 ZIP package on transient timeout
+        if: steps.upload-linux-zip.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-linux-zip-x64
+          path: v2rayN-linux-64.zip
+          compression-level: 0
+          overwrite: true
           if-no-files-found: error
 
   build-linux-deb-x64:
