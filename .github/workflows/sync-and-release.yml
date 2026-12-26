@@ -395,6 +395,7 @@ jobs:
         with:
           name: pkg-windows-zip-x64
           path: dist/v2rayN-windows-64*.zip
+          compression-level: 0
           if-no-files-found: error
 
   build-windows-exe-x64:
@@ -468,6 +469,7 @@ jobs:
         with:
           name: pkg-windows-exe-x64
           path: dist/v2rayN-windows-64*.exe
+          compression-level: 0
           if-no-files-found: error
 
   build-linux-zip-x64:
@@ -540,6 +542,7 @@ jobs:
         with:
           name: pkg-linux-zip-x64
           path: v2rayN-linux-64.zip
+          compression-level: 0
           if-no-files-found: error
 
   build-linux-deb-x64:
@@ -595,10 +598,23 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb"
 
       - name: Upload Linux x64 DEB package
+        id: upload-deb
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: pkg-linux-deb-x64
           path: dist/deb/v2rayN-linux-64.deb
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Retry Upload Linux x64 DEB package on transient timeout
+        if: steps.upload-deb.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-linux-deb-x64
+          path: dist/deb/v2rayN-linux-64.deb
+          compression-level: 0
+          overwrite: true
           if-no-files-found: error
 
   build-linux-rpm-x64:
@@ -674,10 +690,23 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/dist/rpm/v2rayN-linux-rhel-64.rpm"
 
       - name: Upload Linux x64 RPM package
+        id: upload-rpm
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: pkg-linux-rpm-x64
           path: dist/rpm/v2rayN-linux-rhel-64.rpm
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Retry Upload Linux x64 RPM package on transient timeout
+        if: steps.upload-rpm.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-linux-rpm-x64
+          path: dist/rpm/v2rayN-linux-rhel-64.rpm
+          compression-level: 0
+          overwrite: true
           if-no-files-found: error
 
   publish-release:
