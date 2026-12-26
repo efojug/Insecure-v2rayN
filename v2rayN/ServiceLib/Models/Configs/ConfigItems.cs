@@ -140,7 +140,6 @@ public class TunModeItem
     public bool AutoRoute { get; set; } = true;
     public bool StrictRoute { get; set; } = true;
     public bool XrayRouteOnly { get; set; } = true;
-    public string Stack { get; set; }
     public int Mtu { get; set; }
     public bool EnableIPv6Address { get; set; }
     public string IcmpRouting { get; set; }
@@ -150,6 +149,7 @@ public class TunModeItem
     public List<string>? RouteExcludeAddress { get; set; }
     public string IPv4Address { get; set; }
     public string IPv6Address { get; set; }
+    public bool EnableBridge { get; set; }
     public bool AutoRedirect { get; set; } = false;
     public List<string>? IncludeInterface { get; set; }
     public List<string>? IncludeMacAddress { get; set; }
