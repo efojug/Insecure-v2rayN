@@ -565,10 +565,24 @@ jobs:
         run: |
           set -euo pipefail
           command -v 7z >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y 7zip)
-          wget -nv --tries=4 --retry-connrefused -O v2rayN-linux-64.zip \
-            "https://raw.githubusercontent.com/2dust/v2rayN-core-bin/master/v2rayN-linux-64.zip" || \
-          wget -nv --tries=4 --retry-connrefused -O v2rayN-linux-64.zip \
+          URLS=(
+            "https://raw.githubusercontent.com/2dust/v2rayN-core-bin/master/v2rayN-linux-64.zip"
             "https://github.com/2dust/v2rayN-core-bin/raw/refs/heads/master/v2rayN-linux-64.zip"
+          )
+          DOWNLOADED=0
+          for attempt in 1 2 3 4; do
+            for u in "${URLS[@]}"; do
+              rm -f v2rayN-linux-64.zip
+              echo "Downloading Linux core-bin (attempt ${attempt}): ${u}"
+              if curl -fL --retry 3 --retry-delay 3 --retry-all-errors -A "v2rayN-packager" -o v2rayN-linux-64.zip "${u}" && \
+                 [[ -f v2rayN-linux-64.zip ]] && [[ $(stat -c%s v2rayN-linux-64.zip) -gt 10000000 ]]; then
+                DOWNLOADED=1
+                break 2
+              fi
+            done
+            sleep $((attempt * 4))
+          done
+          [[ "${DOWNLOADED}" -eq 1 ]] || { echo "Failed to download v2rayN-linux-64.zip after retries" >&2; exit 1; }
           7z a -tZip v2rayN-linux-64.zip v2rayN-linux-64 -mx1
 
       - name: Upload Linux x64 ZIP package
