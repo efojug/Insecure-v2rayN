@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using CliWrap;
 using CliWrap.Buffered;
 
@@ -14,10 +15,12 @@ public sealed record LinuxTunOptions
 {
     public string TunInterfaceName { get; init; } = "singbox_tun";
     public bool DualStack { get; init; }
+    public IReadOnlyList<string>? TunAddresses { get; init; }
     public IReadOnlyList<string>? IncludeInterface { get; init; }
     public IReadOnlyList<string>? IncludeMacAddress { get; init; }
     public IReadOnlyList<string>? RouteExcludeAddressSet { get; init; }
     public IReadOnlyDictionary<string, Ruleset4Sbox>? VerifiedExcludeRulesets { get; init; }
+    public IReadOnlyDictionary<string, string>? VerifiedExcludeRulesetHashes { get; init; }
     public IReadOnlyList<Rule4Sbox>? PreMatchBypassRules { get; init; }
     public string? BridgeNotifySocketPath { get; init; }
     public string? LocalSrssDir { get; init; }
@@ -33,7 +36,8 @@ public static partial class LinuxTunValidator
     private static readonly SemanticVersion _minBypassVersion = new(1, 13, 0);
     private static readonly SemanticVersion _minMacAndDnsModeVersion = new(1, 14, 0);
 
-    private static readonly ConcurrentDictionary<string, (long Length, DateTime LastWriteUtc, DateTime ExeWriteUtc, bool IsValid, string Reason)> _srsDecompileCache =
+    // Keyed by content SHA-256 + sing-box binary mtime so in-place file replacement can never hit a stale positive cache entry.
+    private static readonly ConcurrentDictionary<string, (DateTime ExeWriteUtc, bool IsValid, string Reason)> _srsDecompileCache =
         new(StringComparer.Ordinal);
 
     [GeneratedRegex(@"sing-box\s+version\s+v?(?<maj>\d+)\.(?<min>\d+)(?:\.(?<pat>\d+))?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -124,6 +128,32 @@ public static partial class LinuxTunValidator
             validatorResult.Errors.Add(LinuxAutoRedirectTexts.MsgAutoRedirectRequiresAutoRoute);
         }
 
+        var tunAddresses = new List<string>(2);
+        var rawTunIpv4 = tun.IPv4Address.NullIfEmpty() ?? Global.TunIPv4Address.First();
+        if (!TryParseStrictCidr(rawTunIpv4, allowWildcard: false, out var canonicalTunV4, out var tunV4Family)
+            || tunV4Family != AddressFamily.InterNetwork)
+        {
+            validatorResult.Errors.Add($"Invalid TUN IPv4 address CIDR '{rawTunIpv4}' (must be a valid IPv4 prefix).");
+        }
+        else
+        {
+            tunAddresses.Add(canonicalTunV4);
+        }
+
+        if (tun.EnableIPv6Address)
+        {
+            var rawTunIpv6 = tun.IPv6Address.NullIfEmpty() ?? Global.TunIPv6Address.First();
+            if (!TryParseStrictCidr(rawTunIpv6, allowWildcard: false, out var canonicalTunV6, out var tunV6Family)
+                || tunV6Family != AddressFamily.InterNetworkV6)
+            {
+                validatorResult.Errors.Add($"Invalid TUN IPv6 address CIDR '{rawTunIpv6}' (DualStack=true requires a valid IPv6 prefix).");
+            }
+            else
+            {
+                tunAddresses.Add(canonicalTunV6);
+            }
+        }
+
         if (!TryNormalizeInterfaces(tun.IncludeInterface, out var includeInterfaces, out var ifError))
         {
             validatorResult.Errors.Add(ifError!);
@@ -149,12 +179,13 @@ public static partial class LinuxTunValidator
         }
 
         var resolveRealSingboxExe = singboxExePathOverride is not null || singboxVersionOverride is null;
-        var (setsOk, excludeSets, verifiedExcludeMap, setError) = await ValidateRouteExcludeAddressSetsCoreAsync(
+        var (setsOk, excludeSets, verifiedExcludeMap, verifiedHashMap, setError) = await ValidateRouteExcludeAddressSetsCoreAsync(
                 tun.RouteExcludeAddressSet,
                 isolatedContext.RoutingItem,
                 localSrssDirOverride,
                 singboxExePathOverride,
                 resolveRealSingboxExe,
+                pinSnapshotCopies: true,
                 cancellationToken)
             .ConfigureAwait(false);
         if (!setsOk)
@@ -201,6 +232,10 @@ public static partial class LinuxTunValidator
             immutableExcludeMap = new ReadOnlyDictionary<string, Ruleset4Sbox>(clonedDict);
         }
 
+        IReadOnlyDictionary<string, string>? immutableHashMap = verifiedHashMap is { Count: > 0 }
+            ? new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(verifiedHashMap, StringComparer.Ordinal))
+            : null;
+
         IReadOnlyList<Rule4Sbox>? immutableBypassRules = bypassRules is { Count: > 0 }
             ? Array.AsReadOnly(bypassRules.Select(r => JsonUtils.DeepCopy(r)).ToArray())
             : null;
@@ -211,10 +246,12 @@ public static partial class LinuxTunValidator
             {
                 TunInterfaceName = DefaultTunInterfaceName,
                 DualStack = tun.EnableIPv6Address,
+                TunAddresses = Array.AsReadOnly(tunAddresses.ToArray()),
                 IncludeInterface = includeInterfaces is { Count: > 0 } ? Array.AsReadOnly(includeInterfaces.ToArray()) : null,
                 IncludeMacAddress = includeMacs is { Count: > 0 } ? Array.AsReadOnly(includeMacs.ToArray()) : null,
                 RouteExcludeAddressSet = excludeSets is { Count: > 0 } ? Array.AsReadOnly(excludeSets.ToArray()) : null,
                 VerifiedExcludeRulesets = immutableExcludeMap,
+                VerifiedExcludeRulesetHashes = immutableHashMap,
                 PreMatchBypassRules = immutableBypassRules,
                 BridgeNotifySocketPath = socketPath,
                 LocalSrssDir = localSrssDirOverride,
@@ -274,11 +311,75 @@ public static partial class LinuxTunValidator
             return false;
         }
 
-        var addrCount = (tunObj["address"] as JsonArray)?.Count ?? 0;
-        var expectedAddrCount = expected.DualStack ? 2 : 1;
-        if (addrCount != expectedAddrCount)
+        // Strictly verify TUN address count AND actual IPv4 / IPv6 address families against DualStack snapshot.
+        if (tunObj["address"] is not JsonArray addrArr || addrArr.Count == 0)
         {
-            error = $"TUN address family count mismatch (expected {expectedAddrCount}, got {addrCount})";
+            error = "TUN inbound is missing 'address' array";
+            return false;
+        }
+
+        var expectedAddrCount = expected.DualStack ? 2 : 1;
+        if (addrArr.Count != expectedAddrCount)
+        {
+            error = $"TUN address count mismatch (expected {expectedAddrCount}, got {addrArr.Count})";
+            return false;
+        }
+
+        var ipv4Count = 0;
+        var ipv6Count = 0;
+        var parsedTunAddrs = new List<string>(addrArr.Count);
+        foreach (var addrNode in addrArr)
+        {
+            if (addrNode is not JsonValue av || !av.TryGetValue<string>(out var rawAddr)
+                || !TryParseStrictCidr(rawAddr, allowWildcard: false, out var canonicalAddr, out var fam))
+            {
+                error = $"TUN inbound contains invalid address CIDR '{addrNode}'";
+                return false;
+            }
+            parsedTunAddrs.Add(canonicalAddr);
+            if (fam == AddressFamily.InterNetwork)
+            {
+                ipv4Count++;
+            }
+            else if (fam == AddressFamily.InterNetworkV6)
+            {
+                ipv6Count++;
+            }
+        }
+
+        var expectedV6Count = expected.DualStack ? 1 : 0;
+        if (ipv4Count != 1 || ipv6Count != expectedV6Count)
+        {
+            error = $"TUN address family mismatch for DualStack={expected.DualStack} (expected 1 IPv4 + {expectedV6Count} IPv6, got {ipv4Count} IPv4 + {ipv6Count} IPv6)";
+            return false;
+        }
+
+        if (expected.TunAddresses is { Count: > 0 }
+            && !parsedTunAddrs.SequenceEqual(expected.TunAddresses, StringComparer.Ordinal))
+        {
+            error = "TUN inbound addresses drifted from validated snapshot";
+            return false;
+        }
+
+        // Verify include_interface, include_mac_address, and route_exclude_address_set match snapshot verbatim.
+        if (!TryExtractOptionalStringArray(tunObj["include_interface"], "include_interface", out var actualInterfaces, out error)
+            || !actualInterfaces.SequenceEqual(expected.IncludeInterface ?? [], StringComparer.Ordinal))
+        {
+            error ??= "TUN include_interface does not match validated snapshot";
+            return false;
+        }
+
+        if (!TryExtractOptionalStringArray(tunObj["include_mac_address"], "include_mac_address", out var actualMacs, out error)
+            || !actualMacs.SequenceEqual(expected.IncludeMacAddress ?? [], StringComparer.Ordinal))
+        {
+            error ??= "TUN include_mac_address does not match validated snapshot";
+            return false;
+        }
+
+        if (!TryExtractOptionalStringArray(tunObj["route_exclude_address_set"], "route_exclude_address_set", out var actualExcludeSets, out error)
+            || !actualExcludeSets.SequenceEqual(expected.RouteExcludeAddressSet ?? [], StringComparer.Ordinal))
+        {
+            error ??= "TUN route_exclude_address_set does not match validated snapshot";
             return false;
         }
 
@@ -306,6 +407,14 @@ public static partial class LinuxTunValidator
                     return false;
                 }
 
+                if (expected.VerifiedExcludeRulesets is not null
+                    && expected.VerifiedExcludeRulesets.TryGetValue(tag, out var expectedSet)
+                    && !string.Equals(rsType, expectedSet.type, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = $"static TUN exclude tag '{tag}' rule_set type '{rsType}' drifted from snapshot type '{expectedSet.type}'";
+                    return false;
+                }
+
                 if (string.Equals(rsType, "local", StringComparison.OrdinalIgnoreCase))
                 {
                     var rsPath = rsObj["path"]?.GetValue<string>();
@@ -314,8 +423,68 @@ public static partial class LinuxTunValidator
                         error = $"static TUN exclude local file for '{tag}' is not an existing rooted path: '{rsPath}'";
                         return false;
                     }
+
+                    if (expected.VerifiedExcludeRulesets is not null
+                        && expected.VerifiedExcludeRulesets.TryGetValue(tag, out var expectedLocalSet)
+                        && !string.Equals(rsPath, expectedLocalSet.path, StringComparison.Ordinal))
+                    {
+                        error = $"static TUN exclude local path for '{tag}' drifted from pinned snapshot path";
+                        return false;
+                    }
+
+                    if (expected.VerifiedExcludeRulesetHashes is not null
+                        && expected.VerifiedExcludeRulesetHashes.TryGetValue(tag, out var expectedSha256))
+                    {
+                        var actualSha256 = ComputeFileSha256Hex(rsPath);
+                        if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            error = $"static TUN exclude pinned file for '{tag}' failed SHA-256 integrity verification";
+                            return false;
+                        }
+                    }
+                }
+                else if (string.Equals(rsType, "inline", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!ValidatePureIpRulesJsonArray(rsObj["rules"], out _, out var inlineErr))
+                    {
+                        error = $"static TUN exclude inline rule-set '{tag}' failed pure-IP check: {inlineErr}";
+                        return false;
+                    }
+                }
+                else
+                {
+                    error = $"unsupported static TUN exclude rule_set type '{rsType}' for tag '{tag}'";
+                    return false;
                 }
             }
+        }
+
+        return true;
+    }
+
+    private static bool TryExtractOptionalStringArray(JsonNode? node, string fieldName, out List<string> values, out string? error)
+    {
+        values = [];
+        error = null;
+        if (node is null)
+        {
+            return true;
+        }
+
+        if (node is not JsonArray arr)
+        {
+            error = $"TUN field '{fieldName}' must be a JSON string array";
+            return false;
+        }
+
+        foreach (var elem in arr)
+        {
+            if (elem is not JsonValue jv || !jv.TryGetValue<string>(out var s) || string.IsNullOrEmpty(s))
+            {
+                error = $"TUN field '{fieldName}' contains an invalid or empty element";
+                return false;
+            }
+            values.Add(s);
         }
 
         return true;
@@ -499,12 +668,13 @@ public static partial class LinuxTunValidator
         out string? error,
         string? singboxExePathOverride = null)
     {
-        var (ok, tags, _, err) = Task.Run(() => ValidateRouteExcludeAddressSetsCoreAsync(
+        var (ok, tags, _, _, err) = Task.Run(() => ValidateRouteExcludeAddressSetsCoreAsync(
                 rawTags,
                 routingItem,
                 localSrssDirOverride,
                 singboxExePathOverride,
                 resolveRealSingboxExe: true,
+                pinSnapshotCopies: false,
                 CancellationToken.None))
             .GetAwaiter()
             .GetResult();
@@ -520,28 +690,30 @@ public static partial class LinuxTunValidator
         string? singboxExePathOverride = null,
         CancellationToken cancellationToken = default)
     {
-        var (ok, tags, _, err) = await ValidateRouteExcludeAddressSetsCoreAsync(
+        var (ok, tags, _, _, err) = await ValidateRouteExcludeAddressSetsCoreAsync(
                 rawTags,
                 routingItem,
                 localSrssDirOverride,
                 singboxExePathOverride,
                 resolveRealSingboxExe: true,
+                pinSnapshotCopies: false,
                 cancellationToken)
             .ConfigureAwait(false);
         return (ok, tags, err);
     }
 
-    private static async Task<(bool Success, List<string>? NormalizedTags, Dictionary<string, Ruleset4Sbox>? VerifiedMap, string? Error)> ValidateRouteExcludeAddressSetsCoreAsync(
+    private static async Task<(bool Success, List<string>? NormalizedTags, Dictionary<string, Ruleset4Sbox>? VerifiedMap, Dictionary<string, string>? VerifiedHashes, string? Error)> ValidateRouteExcludeAddressSetsCoreAsync(
         IEnumerable<string>? rawTags,
         RoutingItem? routingItem,
         string? localSrssDirOverride,
         string? singboxExePathOverride,
         bool resolveRealSingboxExe,
+        bool pinSnapshotCopies,
         CancellationToken cancellationToken)
     {
         if (rawTags is null)
         {
-            return (true, null, null, null);
+            return (true, null, null, null, null);
         }
 
         var tokens = new List<string>();
@@ -561,17 +733,21 @@ public static partial class LinuxTunValidator
 
         if (tokens.Count == 0)
         {
-            return (true, null, null, null);
+            return (true, null, null, null, null);
         }
 
         if (!TryLoadRawCustomRulesetNodes(routingItem, out var customNodesByTag, out var loadErr))
         {
-            return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet("*", loadErr!));
+            return (false, null, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet("*", loadErr!));
         }
 
         var localSrssDir = localSrssDirOverride ?? Utils.GetBinPath("srss");
+        var snapshotStoreDir = localSrssDirOverride is not null
+            ? Path.Combine(localSrssDirOverride, ".verified-rulesets")
+            : Utils.GetBinConfigPath("verified-rulesets");
         var singboxExe = ResolveSingboxExePath(singboxExePathOverride, resolveRealSingboxExe);
         var verifiedMap = new Dictionary<string, Ruleset4Sbox>(tokens.Count, StringComparer.Ordinal);
+        var verifiedHashes = new Dictionary<string, string>(tokens.Count, StringComparer.Ordinal);
 
         foreach (var tag in tokens)
         {
@@ -579,48 +755,61 @@ public static partial class LinuxTunValidator
                 || tag.EndsWith(".srs", StringComparison.OrdinalIgnoreCase)
                 || tag.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             {
-                return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
+                return (false, null, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
                     tag,
                     "expected a rule-set tag, not a file path, CIDR, or prefix expression"));
             }
 
             if (IPAddress.TryParse(tag, out _) || tag.StartsWith("geosite", StringComparison.OrdinalIgnoreCase))
             {
-                return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
+                return (false, null, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
                     tag,
                     "GeoSite or raw IP/domain cannot be used in route_exclude_address_set"));
             }
 
             if (customNodesByTag.TryGetValue(tag, out var customObj))
             {
-                var (customOk, resolvedSet, customReason) = await ValidateAndResolveCustomIpRulesetAsync(
+                var (customOk, resolvedSet, contentHash, customReason) = await ValidateAndResolveCustomIpRulesetAsync(
                         tag,
                         customObj,
+                        snapshotStoreDir,
+                        pinSnapshotCopies,
                         singboxExe,
                         cancellationToken)
                     .ConfigureAwait(false);
                 if (!customOk || resolvedSet is null)
                 {
-                    return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(tag, customReason));
+                    return (false, null, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(tag, customReason));
                 }
 
                 verifiedMap[tag] = resolvedSet;
+                if (!string.IsNullOrEmpty(contentHash))
+                {
+                    verifiedHashes[tag] = contentHash;
+                }
                 continue;
             }
 
             if (!SrsFileHelper.TryGetManagedSrsPath(localSrssDir, tag, out var srsPath) || !File.Exists(srsPath))
             {
-                return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
+                return (false, null, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
                     tag,
                     "tag is neither defined in custom rule-sets nor present as a verified local .srs file"));
             }
 
             var canonicalSrsPath = Path.GetFullPath(srsPath);
-            var (srsOk, srsReason) = await ValidateBinarySrsFileAsync(canonicalSrsPath, singboxExe, cancellationToken)
+            var (srsOk, pinnedPath, srsHash, srsReason) = await StageAndValidateLocalRulesetFileAsync(
+                    tag,
+                    canonicalSrsPath,
+                    format: "binary",
+                    snapshotStoreDir,
+                    pinSnapshotCopies,
+                    singboxExe,
+                    cancellationToken)
                 .ConfigureAwait(false);
-            if (!srsOk)
+            if (!srsOk || string.IsNullOrEmpty(pinnedPath))
             {
-                return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(tag, srsReason));
+                return (false, null, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(tag, srsReason));
             }
 
             verifiedMap[tag] = new Ruleset4Sbox
@@ -628,11 +817,17 @@ public static partial class LinuxTunValidator
                 tag = tag,
                 type = "local",
                 format = "binary",
-                path = canonicalSrsPath,
+                path = pinnedPath,
             };
+            verifiedHashes[tag] = srsHash;
         }
 
-        return (true, tokens, verifiedMap, null);
+        if (pinSnapshotCopies)
+        {
+            PruneStaleRuleSetSnapshotsBestEffort(snapshotStoreDir, verifiedMap.Values.Select(v => v.path));
+        }
+
+        return (true, tokens, verifiedMap, verifiedHashes, null);
     }
 
     private static bool TryLoadRawCustomRulesetNodes(
@@ -704,9 +899,11 @@ public static partial class LinuxTunValidator
         return true;
     }
 
-    private static async Task<(bool Success, Ruleset4Sbox? Resolved, string Reason)> ValidateAndResolveCustomIpRulesetAsync(
+    private static async Task<(bool Success, Ruleset4Sbox? Resolved, string? ContentSha256, string Reason)> ValidateAndResolveCustomIpRulesetAsync(
         string tag,
         JsonObject rawRuleset,
+        string snapshotStoreDir,
+        bool pinSnapshotCopy,
         string? singboxExe,
         CancellationToken cancellationToken)
     {
@@ -721,13 +918,13 @@ public static partial class LinuxTunValidator
                 }
                 if (propName is not ("tag" or "type" or "rules"))
                 {
-                    return (false, null, $"inline rule-set contains unsupported property '{propName}'");
+                    return (false, null, null, $"inline rule-set contains unsupported property '{propName}'");
                 }
             }
 
             if (!ValidatePureIpRulesJsonArray(rawRuleset["rules"], out var normalizedRules, out var reason))
             {
-                return (false, null, reason);
+                return (false, null, null, reason);
             }
 
             return (true, new Ruleset4Sbox
@@ -735,7 +932,7 @@ public static partial class LinuxTunValidator
                 tag = tag,
                 type = "inline",
                 rules = normalizedRules,
-            }, string.Empty);
+            }, null, string.Empty);
         }
 
         if (string.Equals(type, "local", StringComparison.OrdinalIgnoreCase))
@@ -744,12 +941,12 @@ public static partial class LinuxTunValidator
             var rawPath = rawRuleset["path"]?.GetValue<string>()?.Trim();
             if (string.IsNullOrEmpty(format) || string.IsNullOrEmpty(rawPath))
             {
-                return (false, null, "local rule-set is missing format or path");
+                return (false, null, null, "local rule-set is missing format or path");
             }
 
             if (format is not ("source" or "binary"))
             {
-                return (false, null, $"unsupported local rule-set format '{format}' (expected 'source' or 'binary')");
+                return (false, null, null, $"unsupported local rule-set format '{format}' (expected 'source' or 'binary')");
             }
 
             string? resolvedPath = null;
@@ -788,24 +985,21 @@ public static partial class LinuxTunValidator
 
             if (string.IsNullOrEmpty(resolvedPath))
             {
-                return (false, null, $"local rule-set file not found: '{rawPath}'");
+                return (false, null, null, $"local rule-set file not found: '{rawPath}'");
             }
 
-            if (format == "source")
+            var (ok, pinnedOrResolvedPath, sha256, fileReason) = await StageAndValidateLocalRulesetFileAsync(
+                    tag,
+                    resolvedPath,
+                    format,
+                    snapshotStoreDir,
+                    pinSnapshotCopy,
+                    singboxExe,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (!ok || string.IsNullOrEmpty(pinnedOrResolvedPath))
             {
-                if (!ValidatePureIpSourceRulesetFile(resolvedPath, out var srcReason))
-                {
-                    return (false, null, srcReason);
-                }
-            }
-            else
-            {
-                var (binOk, binReason) = await ValidateBinarySrsFileAsync(resolvedPath, singboxExe, cancellationToken)
-                    .ConfigureAwait(false);
-                if (!binOk)
-                {
-                    return (false, null, binReason);
-                }
+                return (false, null, null, fileReason);
             }
 
             return (true, new Ruleset4Sbox
@@ -813,11 +1007,150 @@ public static partial class LinuxTunValidator
                 tag = tag,
                 type = "local",
                 format = format,
-                path = resolvedPath,
-            }, string.Empty);
+                path = pinnedOrResolvedPath,
+            }, sha256, string.Empty);
         }
 
-        return (false, null, $"rule-set type '{type}' is not supported for static TUN kernel exclusion (use verified local or inline pure-IP rule-sets)");
+        return (false, null, null, $"rule-set type '{type}' is not supported for static TUN kernel exclusion (use verified local or inline pure-IP rule-sets)");
+    }
+
+    public static string ComputeFileSha256Hex(string filePath)
+    {
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return Convert.ToHexStringLower(SHA256.HashData(fs));
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static async Task<(bool IsValid, string? EffectivePath, string Sha256, string Reason)> StageAndValidateLocalRulesetFileAsync(
+        string tag,
+        string sourcePath,
+        string format,
+        string snapshotStoreDir,
+        bool pinSnapshotCopy,
+        string? singboxExe,
+        CancellationToken cancellationToken)
+    {
+        byte[] rawBytes;
+        try
+        {
+            rawBytes = await File.ReadAllBytesAsync(sourcePath, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return (false, null, string.Empty, $"failed to read local rule-set '{sourcePath}': {ex.Message}");
+        }
+
+        var sha256 = Convert.ToHexStringLower(SHA256.HashData(rawBytes));
+        var ext = format == "source" ? ".json" : ".srs";
+        var targetDir = pinSnapshotCopy ? snapshotStoreDir : Path.GetTempPath();
+        Directory.CreateDirectory(targetDir);
+
+        var tempCandidatePath = Path.Combine(targetDir, $".stage-{SanitizeTagForFileName(tag)}-{Guid.NewGuid():N}{ext}");
+        try
+        {
+            await File.WriteAllBytesAsync(tempCandidatePath, rawBytes, cancellationToken).ConfigureAwait(false);
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    File.SetUnixFileMode(tempCandidatePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+                catch
+                {
+                }
+            }
+
+            bool isValid;
+            string reason;
+            if (format == "source")
+            {
+                isValid = ValidatePureIpSourceRulesetFile(tempCandidatePath, out reason);
+            }
+            else
+            {
+                (isValid, reason) = await ValidateBinarySrsFileAsync(tempCandidatePath, sha256, singboxExe, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (!isValid)
+            {
+                return (false, null, string.Empty, reason);
+            }
+
+            if (!pinSnapshotCopy)
+            {
+                return (true, sourcePath, sha256, string.Empty);
+            }
+
+            var pinnedPath = Path.GetFullPath(Path.Combine(snapshotStoreDir, $"{SanitizeTagForFileName(tag)}-{sha256[..16]}{ext}"));
+            if (!File.Exists(pinnedPath) || !string.Equals(ComputeFileSha256Hex(pinnedPath), sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                File.Move(tempCandidatePath, pinnedPath, overwrite: true);
+            }
+
+            return (true, pinnedPath, sha256, string.Empty);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempCandidatePath))
+                {
+                    File.Delete(tempCandidatePath);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static string SanitizeTagForFileName(string tag)
+    {
+        var sb = new StringBuilder(tag.Length);
+        foreach (var ch in tag)
+        {
+            sb.Append(char.IsLetterOrDigit(ch) || ch is '-' or '_' ? ch : '_');
+        }
+        return sb.Length > 0 ? sb.ToString() : "ruleset";
+    }
+
+    private static void PruneStaleRuleSetSnapshotsBestEffort(string snapshotStoreDir, IEnumerable<string?> keepPaths)
+    {
+        try
+        {
+            if (!Directory.Exists(snapshotStoreDir))
+            {
+                return;
+            }
+
+            var keepSet = new HashSet<string>(
+                keepPaths.Where(p => !string.IsNullOrEmpty(p)).Select(p => Path.GetFullPath(p!)),
+                StringComparer.Ordinal);
+            var cutoffUtc = DateTime.UtcNow.AddHours(-24);
+
+            foreach (var file in Directory.GetFiles(snapshotStoreDir))
+            {
+                var full = Path.GetFullPath(file);
+                if (keepSet.Contains(full))
+                {
+                    continue;
+                }
+                if (File.GetLastWriteTimeUtc(full) < cutoffUtc)
+                {
+                    try { File.Delete(full); } catch { }
+                }
+            }
+        }
+        catch
+        {
+        }
     }
 
     public static bool ValidatePureIpSourceRulesetFile(string fullPath, out string reason)
@@ -1001,11 +1334,12 @@ public static partial class LinuxTunValidator
     }
 
     private static async Task<(bool IsValid, string Reason)> ValidateBinarySrsFileAsync(
-        string fullPath,
+        string stagedPath,
+        string contentSha256,
         string? singboxExe,
         CancellationToken cancellationToken)
     {
-        if (!VerifySrsBinaryHeaderAndZlib(fullPath, out var headerReason))
+        if (!VerifySrsBinaryHeaderAndZlib(stagedPath, out var headerReason))
         {
             return (false, headerReason);
         }
@@ -1015,11 +1349,8 @@ public static partial class LinuxTunValidator
             return (true, string.Empty);
         }
 
-        var fi = new FileInfo(fullPath);
         var exeMtime = File.GetLastWriteTimeUtc(singboxExe);
-        if (_srsDecompileCache.TryGetValue(fullPath, out var cached)
-            && cached.Length == fi.Length
-            && cached.LastWriteUtc == fi.LastWriteTimeUtc
+        if (_srsDecompileCache.TryGetValue(contentSha256, out var cached)
             && cached.ExeWriteUtc == exeMtime)
         {
             return (cached.IsValid, cached.Reason);
@@ -1032,7 +1363,7 @@ public static partial class LinuxTunValidator
             cts.CancelAfter(TimeSpan.FromSeconds(5));
 
             var decompileResult = await Cli.Wrap(singboxExe)
-                .WithArguments(["rule-set", "decompile", "-o", tempJson, fullPath])
+                .WithArguments(["rule-set", "decompile", "-o", tempJson, stagedPath])
                 .WithValidation(CommandResultValidation.None)
                 .ExecuteBufferedAsync(cts.Token)
                 .ConfigureAwait(false);
@@ -1043,12 +1374,12 @@ public static partial class LinuxTunValidator
                     ? decompileResult.StandardOutput
                     : decompileResult.StandardError;
                 var failReason = $"sing-box rule-set decompile failed: {errText?.Trim()}";
-                _srsDecompileCache[fullPath] = (fi.Length, fi.LastWriteTimeUtc, exeMtime, false, failReason);
+                _srsDecompileCache[contentSha256] = (exeMtime, false, failReason);
                 return (false, failReason);
             }
 
             var isValid = ValidatePureIpSourceRulesetFile(tempJson, out var ruleReason);
-            _srsDecompileCache[fullPath] = (fi.Length, fi.LastWriteTimeUtc, exeMtime, isValid, ruleReason);
+            _srsDecompileCache[contentSha256] = (exeMtime, isValid, ruleReason);
             return (isValid, ruleReason);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

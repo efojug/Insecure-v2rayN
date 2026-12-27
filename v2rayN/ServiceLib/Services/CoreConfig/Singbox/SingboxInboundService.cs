@@ -68,12 +68,19 @@ public partial class CoreConfigSingboxService
                     : _config.TunModeItem.DnsMode.NullIfEmpty();
 
                 var enableIpv6 = context.LinuxTunOptions?.DualStack ?? (_config.TunModeItem.EnableIPv6Address == true);
-                var address = _config.TunModeItem.IPv4Address.NullIfEmpty() ?? Global.TunIPv4Address.First();
-                tunInbound.address = [address];
-                if (enableIpv6)
+                if (context.LinuxTunOptions is { TunAddresses.Count: > 0 } linuxAddrOpts)
                 {
-                    var address6 = _config.TunModeItem.IPv6Address.NullIfEmpty() ?? Global.TunIPv6Address.First();
-                    tunInbound.address.Add(address6);
+                    tunInbound.address = linuxAddrOpts.TunAddresses.ToList();
+                }
+                else
+                {
+                    var address = _config.TunModeItem.IPv4Address.NullIfEmpty() ?? Global.TunIPv4Address.First();
+                    tunInbound.address = [address];
+                    if (enableIpv6)
+                    {
+                        var address6 = _config.TunModeItem.IPv6Address.NullIfEmpty() ?? Global.TunIPv6Address.First();
+                        tunInbound.address.Add(address6);
+                    }
                 }
                 tunInbound.route_exclude_address = _config.TunModeItem.RouteExcludeAddress?.ToList();
                 if (context.LinuxTunOptions is { } linuxTun)

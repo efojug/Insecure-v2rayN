@@ -551,6 +551,48 @@ public class CoreConfigSingboxTunTests : CoreConfigSingboxServiceTestsBase
             oldBypassValidator,
             hasIndependentPreCore: false);
         await oldBypassValidator.Success.Should().BeFalse();
+
+        // 4. DualStack=true with two IPv4 addresses (missing IPv6) must fail both snapshot validation AND candidate JSON verification
+        var fakeDualStackCfg = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        fakeDualStackCfg.TunModeItem.EnableTun = true;
+        fakeDualStackCfg.TunModeItem.AutoRoute = true;
+        fakeDualStackCfg.TunModeItem.AutoRedirect = true;
+        fakeDualStackCfg.TunModeItem.EnableIPv6Address = true;
+        fakeDualStackCfg.TunModeItem.IPv4Address = "172.18.0.1/30";
+        fakeDualStackCfg.TunModeItem.IPv6Address = "172.19.0.1/30";
+        var fakeDualValidator = NodeValidatorResult.Empty();
+        _ = LinuxTunValidator.ValidateAndBuildSnapshot(
+            baseContext with { AppConfig = fakeDualStackCfg },
+            fakeDualValidator,
+            hasIndependentPreCore: false);
+        await fakeDualValidator.Success.Should().BeFalse();
+
+        const string twoIpv4TunJson = """
+            {
+              "inbounds": [
+                {
+                  "type": "tun",
+                  "interface_name": "singbox_tun",
+                  "address": ["172.18.0.1/30", "172.19.0.1/30"],
+                  "auto_route": true,
+                  "auto_redirect": true,
+                  "include_interface": ["lo", "br0"],
+                  "include_mac_address": ["02:00:00:00:00:01"]
+                }
+              ],
+              "outbounds": [],
+              "route": { "rules": [] }
+            }
+            """;
+        await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(twoIpv4TunJson, validatedCtx!.LinuxTunOptions!, out _)
+            .Should().BeFalse();
+
+        // 5. Drift in include_interface or include_mac_address in final JSON must also be rejected
+        var driftedJson = JsonNode.Parse(gen.Data!.ToString()!)!.AsObject();
+        var tunNode = driftedJson["inbounds"]!.AsArray().OfType<JsonObject>().Single(i => i["type"]?.GetValue<string>() == "tun");
+        tunNode["include_interface"] = new JsonArray("eth9");
+        await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(driftedJson.ToJsonString(), validatedCtx.LinuxTunOptions!, out _)
+            .Should().BeFalse();
     }
 
     private sealed class BlockingTrapSynchronizationContext : SynchronizationContext

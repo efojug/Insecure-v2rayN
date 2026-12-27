@@ -19,9 +19,17 @@ public class CoreManager
     private ProcessService? _processPreService;
     private LinuxTunInstanceRecord? _activeLinuxTunInstance;
     private CoreConfigContext? _activeMainContext;
+    private CoreConfigContext? _activePreContext;
     private bool _linuxSudo = false;
     private Func<bool, string, Task>? _updateFunc;
     private const string _tag = "CoreHandler";
+
+    /// <summary>
+    ///     Additional post-spawn liveness window (on top of <see cref="RunProcessNormal" />'s initial 100ms check)
+    ///     used to detect delayed core startup failures (e.g. port bind, TUN/nftables setup, or sudo errors at ~200-700ms)
+    ///     before committing state or notifying the external bridge daemon.
+    /// </summary>
+    public TimeSpan StartupStabilityWindow { get; set; } = TimeSpan.FromMilliseconds(750);
 
     public async Task Init(Config config, Func<bool, string, Task> updateFunc)
     {
@@ -135,11 +143,22 @@ public class CoreManager
                 }
             }
 
-            // 2. Capture last known working main config/context before tearing down active instance.
+            // 2. Re-verify staged candidate file(s) still exist right before stopping the active instance.
+            if (!File.Exists(stagingMainPath) || (stagingPrePath is not null && !File.Exists(stagingPrePath)))
+            {
+                await UpdateFunc(true, ResUI.FailedReadConfiguration);
+                return false;
+            }
+
+            // 3. Capture last known working config/context snapshot before tearing down active instance.
             var hadActiveInstance = _processService is { HasExited: false } || _linuxSudo;
             var previousMainContext = hadActiveInstance ? _activeMainContext : null;
+            var previousPreContext = hadActiveInstance ? _activePreContext : null;
             var previousMainConfigBytes = hadActiveInstance && File.Exists(targetMainPath)
                 ? await File.ReadAllBytesAsync(targetMainPath)
+                : null;
+            var previousPreConfigBytes = hadActiveInstance && previousPreContext is not null && File.Exists(targetPrePath)
+                ? await File.ReadAllBytesAsync(targetPrePath)
                 : null;
 
             await UpdateFunc(false, $"{node.GetSummary()}");
@@ -148,35 +167,69 @@ public class CoreManager
             await CoreStop();
             await Task.Delay(100);
 
-            File.Move(stagingMainPath, targetMainPath, overwrite: true);
-            if (stagingPrePath is not null)
+            // 4. Unified switchover + startup + readiness window: any exception or delayed exit triggers rollback.
+            var switchedAndReady = false;
+            string? switchoverError = null;
+            try
             {
-                File.Move(stagingPrePath, targetPrePath, overwrite: true);
+                File.Move(stagingMainPath, targetMainPath, overwrite: true);
+                if (stagingPrePath is not null)
+                {
+                    File.Move(stagingPrePath, targetPrePath, overwrite: true);
+                }
+
+                if (Utils.IsWindows() && (mainContext.IsTunEnabled || preContext?.IsTunEnabled == true))
+                {
+                    await Task.Delay(100);
+                    await WindowsUtils.RemoveTunDevice();
+                }
+
+                if (await CoreStart(mainContext)
+                    && await WaitForCoreStartupReadinessAsync(_processService, StartupStabilityWindow))
+                {
+                    await WaitForProxyPort(preContext);
+                    if (_processService is { HasExited: false }
+                        && await CoreStartPreService(preContext, configAlreadyStaged: true)
+                        && (preContext is null || await WaitForCoreStartupReadinessAsync(_processPreService, TimeSpan.FromMilliseconds(300))))
+                    {
+                        switchedAndReady = true;
+                    }
+                    else
+                    {
+                        switchoverError = ResUI.FailedToRunCore;
+                    }
+                }
+                else
+                {
+                    switchoverError = ResUI.FailedToRunCore;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logging.SaveLog(_tag, ex);
+                switchoverError = ex.Message;
+                switchedAndReady = false;
             }
 
-            if (Utils.IsWindows() && (mainContext?.IsTunEnabled == true || preContext?.IsTunEnabled == true))
+            if (!switchedAndReady)
             {
-                await Task.Delay(100);
-                await WindowsUtils.RemoveTunDevice();
-            }
-
-            if (!await CoreStart(mainContext))
-            {
-                await TryRollbackPreviousMainCoreAsync(previousMainContext, previousMainConfigBytes, targetMainPath);
+                await CleanupFailedCandidateProcessesAsync();
+                if (!string.IsNullOrEmpty(switchoverError))
+                {
+                    await UpdateFunc(true, switchoverError);
+                }
+                await TryRollbackPreviousCoreAsync(
+                    previousMainContext,
+                    previousPreContext,
+                    previousMainConfigBytes,
+                    previousPreConfigBytes,
+                    targetMainPath,
+                    targetPrePath);
                 return false;
             }
 
             _activeMainContext = mainContext;
-
-            await WaitForProxyPort(preContext);
-            if (!await CoreStartPreService(preContext, configAlreadyStaged: true))
-            {
-                // Keep the ordinary proxy core available when only the optional TUN
-                // protection core failed. The error is reported above and the caller
-                // must not treat this as a successful TUN startup.
-                return false;
-            }
-
+            _activePreContext = preContext;
             AppManager.Instance.RunningCoreType = preContext?.RunCoreType ?? mainContext.RunCoreType;
 
             var candidateTunInstance = LinuxBridgeNotifier.CreateRecordIfApplicable(mainContext, preContext);
@@ -186,7 +239,7 @@ public class CoreManager
                 await LinuxBridgeNotifier.NotifyCandidateStartedAsync(candidateTunInstance);
             }
 
-            if (_processService != null)
+            if (_processService is { HasExited: false })
             {
                 await UpdateFunc(true, $"{node.GetSummary()}");
             }
@@ -249,6 +302,7 @@ public class CoreManager
         try
         {
             _activeMainContext = null;
+            _activePreContext = null;
             var previousTunInstance = Interlocked.Exchange(ref _activeLinuxTunInstance, null);
             if (previousTunInstance is not null)
             {
@@ -286,7 +340,7 @@ public class CoreManager
     private async Task<bool> CoreStart(CoreConfigContext context)
     {
         var node = context.Node;
-        var coreType = AppManager.Instance.GetCoreType(node, node.ConfigType);
+        var coreType = context.RunCoreType;
         var coreInfo = CoreInfoManager.Instance.GetCoreInfo(coreType);
 
         var displayLog = node.ConfigType != EConfigType.Custom || node.DisplayLog;
@@ -367,29 +421,111 @@ public class CoreManager
         }
     }
 
-    private async Task TryRollbackPreviousMainCoreAsync(
-        CoreConfigContext? previousContext,
-        byte[]? previousConfigBytes,
-        string targetConfigPath)
+    private static async Task<bool> WaitForCoreStartupReadinessAsync(ProcessService? proc, TimeSpan stabilityWindow)
     {
-        if (previousContext is null || previousConfigBytes is null)
+        if (proc is null || proc.HasExited)
+        {
+            return false;
+        }
+
+        if (stabilityWindow <= TimeSpan.Zero)
+        {
+            return !proc.HasExited;
+        }
+
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < stabilityWindow)
+        {
+            if (proc.HasExited)
+            {
+                return false;
+            }
+
+            var remaining = stabilityWindow - sw.Elapsed;
+            var slice = remaining < TimeSpan.FromMilliseconds(40) ? remaining : TimeSpan.FromMilliseconds(40);
+            await Task.Delay(slice).ConfigureAwait(false);
+        }
+
+        return !proc.HasExited;
+    }
+
+    private async Task CleanupFailedCandidateProcessesAsync()
+    {
+        try
+        {
+            if (_linuxSudo)
+            {
+                await CoreAdminManager.Instance.KillProcessAsLinuxSudo();
+                _linuxSudo = false;
+            }
+
+            if (_processService != null)
+            {
+                await _processService.StopAsync();
+                _processService.Dispose();
+                _processService = null;
+            }
+
+            if (_processPreService != null)
+            {
+                await _processPreService.StopAsync();
+                _processPreService.Dispose();
+                _processPreService = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+        }
+    }
+
+    private async Task TryRollbackPreviousCoreAsync(
+        CoreConfigContext? previousMainContext,
+        CoreConfigContext? previousPreContext,
+        byte[]? previousMainConfigBytes,
+        byte[]? previousPreConfigBytes,
+        string targetMainPath,
+        string targetPrePath)
+    {
+        if (previousMainContext is null || previousMainConfigBytes is null)
         {
             return;
         }
 
         try
         {
-            await File.WriteAllBytesAsync(targetConfigPath, previousConfigBytes);
-            if (await CoreStart(previousContext))
+            await File.WriteAllBytesAsync(targetMainPath, previousMainConfigBytes);
+            if (previousPreContext is not null && previousPreConfigBytes is not null)
             {
-                _activeMainContext = previousContext;
-                AppManager.Instance.RunningCoreType = previousContext.RunCoreType;
-                var restoredTunRecord = LinuxBridgeNotifier.CreateRecordIfApplicable(previousContext, preContext: null);
+                await File.WriteAllBytesAsync(targetPrePath, previousPreConfigBytes);
+            }
+
+            if (await CoreStart(previousMainContext)
+                && await WaitForCoreStartupReadinessAsync(_processService, TimeSpan.FromMilliseconds(250)))
+            {
+                if (previousPreContext is not null)
+                {
+                    await WaitForProxyPort(previousPreContext);
+                    if (!await CoreStartPreService(previousPreContext, configAlreadyStaged: previousPreConfigBytes is not null))
+                    {
+                        await CleanupFailedCandidateProcessesAsync();
+                        return;
+                    }
+                }
+
+                _activeMainContext = previousMainContext;
+                _activePreContext = previousPreContext;
+                AppManager.Instance.RunningCoreType = previousPreContext?.RunCoreType ?? previousMainContext.RunCoreType;
+                var restoredTunRecord = LinuxBridgeNotifier.CreateRecordIfApplicable(previousMainContext, previousPreContext);
                 Interlocked.Exchange(ref _activeLinuxTunInstance, restoredTunRecord);
                 if (restoredTunRecord is not null)
                 {
                     await LinuxBridgeNotifier.NotifyCandidateStartedAsync(restoredTunRecord);
                 }
+            }
+            else
+            {
+                await CleanupFailedCandidateProcessesAsync();
             }
         }
         catch (Exception ex)
@@ -573,9 +709,10 @@ public class CoreManager
             if (mayNeedSudo
                 && ShouldRunAsSudo(isTunLaunch, coreInfo.CoreType, Utils.IsNonWindows()))
             {
-                _linuxSudo = true;
                 await CoreAdminManager.Instance.Init(_config, _updateFunc);
-                return await CoreAdminManager.Instance.RunProcessAsLinuxSudo(fileName, coreInfo, configPath);
+                var sudoProc = await CoreAdminManager.Instance.RunProcessAsLinuxSudo(fileName, coreInfo, configPath);
+                _linuxSudo = sudoProc is not null;
+                return sudoProc;
             }
 
             return await RunProcessNormal(fileName, coreInfo, configPath, displayLog);

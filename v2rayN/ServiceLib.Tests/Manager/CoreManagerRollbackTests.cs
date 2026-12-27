@@ -1,0 +1,174 @@
+using ServiceLib.Tests.CoreConfig;
+
+namespace ServiceLib.Tests.Manager;
+
+[NotInParallel]
+public class CoreManagerRollbackTests
+{
+    [Test]
+    public async Task LoadCore_LinuxMockProcesses_ShouldRollbackOnCoreSwitchFailureDelayedExitAndVanishedCandidate()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // Full bash script process simulation runs natively on Linux CI (ubuntu-latest) and developer Linux hosts;
+            // on Windows we verify the cross-platform delayed-exit readiness guard directly below.
+            using var shortLived = new ProcessService(
+                fileName: Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe",
+                arguments: "/c ping -n 1 127.0.0.1 >nul & exit /b 1",
+                workingDirectory: Path.GetTempPath(),
+                displayLog: false,
+                redirectInput: false,
+                environmentVars: null,
+                updateFunc: null);
+            await shortLived.StartAsync();
+            var sw = Stopwatch.StartNew();
+            while (!shortLived.HasExited && sw.Elapsed < TimeSpan.FromSeconds(2))
+            {
+                await Task.Delay(25);
+            }
+            await shortLived.HasExited.Should().BeTrue();
+            return;
+        }
+
+        var singboxBinPath = Utils.GetBinPath(Utils.GetExeName("sing-box"), ECoreType.sing_box.ToString());
+        var xrayBinPath = Utils.GetBinPath(Utils.GetExeName("xray"), ECoreType.Xray.ToString());
+        var modeFile = Path.Combine(Path.GetTempPath(), $"v2rayn-mock-mode-{Guid.NewGuid():N}.txt");
+        var pidFile = Path.Combine(Path.GetTempPath(), $"v2rayn-mock-pid-{Guid.NewGuid():N}.txt");
+        var socketPath = Path.Combine(Path.GetTempPath(), $"v2n-rb-{Guid.NewGuid():N}"[..20] + ".sock");
+
+        var existedSingbox = File.Exists(singboxBinPath);
+        var existedXray = File.Exists(xrayBinPath);
+        if (existedSingbox || existedXray)
+        {
+            // Never overwrite real user binaries if present in test output dir.
+            return;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(singboxBinPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(xrayBinPath)!);
+
+            // Mock sing-box: reads mode from modeFile ("ok", "fail_check", "exit_450ms", "vanish_after_check")
+            await File.WriteAllTextAsync(singboxBinPath, $$"""
+                #!/usr/bin/env bash
+                mode="$(cat "{{modeFile}}" 2>/dev/null || echo ok)"
+                if [[ "$1" == "check" ]]; then
+                  if [[ "$mode" == "fail_check" ]]; then
+                    echo "FATAL: simulated sing-box check failure" >&2
+                    exit 1
+                  fi
+                  if [[ "$mode" == "vanish_after_check" ]]; then
+                    candidate_file="$3"
+                    echo "ok" > "{{modeFile}}"
+                    (sleep 0.12; rm -f "$candidate_file") >/dev/null 2>&1 &
+                  fi
+                  exit 0
+                fi
+                echo "$$" > "{{pidFile}}"
+                if [[ "$mode" == "exit_450ms" ]]; then
+                  echo "ok" > "{{modeFile}}"
+                  sleep 0.45
+                  exit 1
+                fi
+                exec sleep 30
+                """);
+            File.SetUnixFileMode(singboxBinPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            // Mock xray: always exits immediately to simulate failed launch after default core switch
+            await File.WriteAllTextAsync(xrayBinPath, """
+                #!/usr/bin/env bash
+                exit 1
+                """);
+            File.SetUnixFileMode(xrayBinPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            CoreConfigTestFactory.BindAppManagerConfig(config);
+            var logs = new ConcurrentQueue<(bool Notify, string Msg)>();
+            await CoreManager.Instance.Init(config, (notify, msg) =>
+            {
+                logs.Enqueue((notify, msg));
+                return Task.CompletedTask;
+            });
+
+            var sboxNodeA = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "node-a", "good-sbox-a");
+            var ctxA = (CoreConfigTestFactory.CreateContext(config, sboxNodeA, ECoreType.sing_box) with
+            {
+                IsLinux = true,
+                IsWindows = false,
+                IsTunEnabled = false,
+                LinuxTunOptions = new LinuxTunOptions
+                {
+                    DualStack = false,
+                    TunAddresses = ["172.18.0.1/30"],
+                    BridgeNotifySocketPath = socketPath,
+                },
+            });
+            // Note: IsTunEnabled=false avoids sudo in CI container while still exercising LoadCore/LinuxBridgeNotifier/rollback.
+            var ctxANoTun = ctxA with { LinuxTunOptions = null };
+
+            // 1. Initial healthy sing-box startup
+            await File.WriteAllTextAsync(modeFile, "ok");
+            var startedA = await CoreManager.Instance.LoadCore(ctxANoTun, preContext: null);
+            await startedA.Should().BeTrue();
+            var pidA = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+
+            // 2. Preflight check failure -> old process PID must remain alive without stopping
+            await File.WriteAllTextAsync(modeFile, "fail_check");
+            var sboxNodeB = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "node-b", "bad-check-b");
+            var ctxB = CoreConfigTestFactory.CreateContext(config, sboxNodeB, ECoreType.sing_box) with { IsLinux = true, IsWindows = false };
+            var startedB = await CoreManager.Instance.LoadCore(ctxB, preContext: null);
+            await startedB.Should().BeFalse();
+            var currentPidAfterFailedCheck = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+            await currentPidAfterFailedCheck.Should().BeEqualTo(pidA);
+
+            // 3. Change global default core to Xray and attempt Xray launch (which fails) -> rollback must still restart sing-box (ctxANoTun.RunCoreType)!
+            await File.WriteAllTextAsync(modeFile, "ok");
+            foreach (var ct in config.CoreTypeItem)
+            {
+                ct.CoreType = ECoreType.Xray;
+            }
+            var xrayNode = CoreConfigTestFactory.CreateSocksNode(ECoreType.Xray, "node-xray", "bad-xray");
+            xrayNode.CoreType = null; // unspecified on node -> global config now says Xray!
+            var ctxXray = CoreConfigTestFactory.CreateContext(config, xrayNode, ECoreType.Xray) with { IsLinux = true, IsWindows = false };
+            var startedXray = await CoreManager.Instance.LoadCore(ctxXray, preContext: null);
+            await startedXray.Should().BeFalse();
+            var pidAfterCoreSwitchRollback = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+            await (pidAfterCoreSwitchRollback != pidA).Should().BeTrue();
+            await AppManager.Instance.RunningCoreType.Should().BeEqualTo(ECoreType.sing_box);
+
+            // 4. Candidate exits at 450ms -> must detect delayed exit, return false, and roll back to healthy sing-box!
+            var pidBeforeDelayedCrash = pidAfterCoreSwitchRollback;
+            await File.WriteAllTextAsync(modeFile, "exit_450ms");
+            var sboxNodeD = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "node-d", "crash-450ms");
+            var ctxD = CoreConfigTestFactory.CreateContext(config, sboxNodeD, ECoreType.sing_box) with { IsLinux = true, IsWindows = false };
+            var startedD = await CoreManager.Instance.LoadCore(ctxD, preContext: null);
+            await startedD.Should().BeFalse();
+            var pidAfter450msRollback = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+            await (pidAfter450msRollback != pidBeforeDelayedCrash).Should().BeTrue();
+            var activeConfigJson = await File.ReadAllTextAsync(Utils.GetBinConfigPath(Global.CoreConfigFileName));
+            await activeConfigJson.Should().Contain(sboxNodeA.Address);
+
+            // 5. Candidate file vanishes right after preflight check (during CoreStop) -> must NOT throw unhandled exception, and must roll back!
+            var pidBeforeVanish = pidAfter450msRollback;
+            await File.WriteAllTextAsync(modeFile, "vanish_after_check");
+            var sboxNodeE = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "node-e", "vanish-candidate");
+            var ctxE = CoreConfigTestFactory.CreateContext(config, sboxNodeE, ECoreType.sing_box) with { IsLinux = true, IsWindows = false };
+            var startedE = await CoreManager.Instance.LoadCore(ctxE, preContext: null);
+            await startedE.Should().BeFalse();
+            var pidAfterVanishRollback = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+            await (pidAfterVanishRollback != pidBeforeVanish).Should().BeTrue();
+            var restoredAfterVanishJson = await File.ReadAllTextAsync(Utils.GetBinConfigPath(Global.CoreConfigFileName));
+            await restoredAfterVanishJson.Should().Contain(sboxNodeA.Address);
+        }
+        finally
+        {
+            await CoreManager.Instance.CoreStop();
+            try { if (File.Exists(singboxBinPath)) File.Delete(singboxBinPath); } catch { }
+            try { if (File.Exists(xrayBinPath)) File.Delete(xrayBinPath); } catch { }
+            try { if (File.Exists(modeFile)) File.Delete(modeFile); } catch { }
+            try { if (File.Exists(pidFile)) File.Delete(pidFile); } catch { }
+            try { if (File.Exists(socketPath)) File.Delete(socketPath); } catch { }
+        }
+    }
+}

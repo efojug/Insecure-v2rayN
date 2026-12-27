@@ -701,7 +701,7 @@ public partial class MainWindowViewModel : MyReactiveObject
                 if (loadSucceeded)
                 {
                     await SysProxyHandler.UpdateSysProxy(_config, false);
-                    await Task.Delay(1000);
+                    await Task.Delay(250);
                 }
             });
             if (!loadSucceeded)

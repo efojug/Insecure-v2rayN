@@ -620,11 +620,31 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             await cfg.route.rule_set!.Count(rs => rs.tag == "tun-inline-ipset").Should().BeEqualTo(1);
             await cfg.route.rule_set!.Count(rs => rs.tag == "geoip-shared-lan").Should().BeEqualTo(1);
             var resolvedLocalSrc = cfg.route.rule_set!.Single(rs => rs.tag == "tun-local-src-ipset");
+            var resolvedLocalSrs = cfg.route.rule_set!.Single(rs => rs.tag == "lan-only-ipset");
             await Path.IsPathRooted(resolvedLocalSrc.path!).Should().BeTrue();
+            await resolvedLocalSrc.path!.Should().NotBeEqualTo(Path.GetFullPath(localSourceRuleset));
+            await resolvedLocalSrs.path!.Should().NotBeEqualTo(Path.GetFullPath(localSrsFile));
             await (cfg.http_clients is null).Should().BeTrue();
 
-            // If a verified static exclude local file disappears before config generation, generation must fail rather than degrading to remote
-            File.Delete(localSrsFile);
+            // In-place replacement of original source files with an illegal IP+port rule-set must NOT affect the validated snapshot!
+            await File.WriteAllTextAsync(localSourceRuleset, """{"version":2,"rules":[{"ip_cidr":["198.51.100.0/24"],"port":[27000]}]}""");
+            await File.WriteAllBytesAsync(localSrsFile, [0x01, 0x02]);
+
+            var afterSourceSwapResult = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
+            await afterSourceSwapResult.Success.Should().BeTrue();
+            await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(afterSourceSwapResult.Data!.ToString(), ctx.LinuxTunOptions!, out var swapVerifyErr)
+                .Should().BeTrue().Because(swapVerifyErr ?? string.Empty);
+            var pinnedJsonText = await File.ReadAllTextAsync(resolvedLocalSrc.path!);
+            await pinnedJsonText.Should().NotContain("27000");
+
+            // Tampering with or deleting the pinned snapshot copy itself must be rejected immediately (never degrading to remote)
+            await File.WriteAllTextAsync(resolvedLocalSrc.path!, """{"version":2,"rules":[{"ip_cidr":["198.51.100.0/24"],"port":[27000]}]}""");
+            var afterPinnedTamperGen = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
+            await afterPinnedTamperGen.Success.Should().BeFalse();
+            await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(afterSourceSwapResult.Data!.ToString(), ctx.LinuxTunOptions!, out _)
+                .Should().BeFalse();
+
+            File.Delete(resolvedLocalSrs.path!);
             var afterDeleteResult = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
             await afterDeleteResult.Success.Should().BeFalse();
         }
