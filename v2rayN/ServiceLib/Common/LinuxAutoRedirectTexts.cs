@@ -32,8 +32,8 @@ public static class LinuxAutoRedirectTexts
         IsZh ? "排除 IP 规则集 (route_exclude_address_set)" : "Exclude IP Rule-Sets (route_exclude_address_set)";
 
     public static string TbTunRouteExcludeAddressSetTip =>
-        IsZh ? "仅填本地 srss 或自定义规则集中已定义的纯 IP 规则集 tag（内核 nftables 直接放行）"
-             : "Tags of verified local/inline IP-only rule-sets bypassed directly in kernel nftables";
+        IsZh ? "仅填本地 srss 或自定义规则集中纯目的 ip_cidr 的规则集 tag（跨 Rule/Global 模式在内核 nftables 直接放行，不支持端口/来源条件）"
+             : "Tags of verified local/inline pure destination ip_cidr rule-sets (bypassed in kernel nftables across all modes; no port/source filters)";
 
     public static string TbTunPreMatchBypass =>
         IsZh ? "预匹配内核直通 (action=bypass)" : "Pre-Match Kernel Bypass (action=bypass)";
@@ -77,9 +77,21 @@ public static class LinuxAutoRedirectTexts
         IsZh ? $"include_mac_address 需要 sing-box 1.14 及以上版本（当前检测到 {detectedVersion}）。"
              : $"include_mac_address requires sing-box >= 1.14 (detected {detectedVersion}).";
 
+    public static string MsgSingboxVersionTooOldForBypass(string detectedVersion) =>
+        IsZh ? $"action=bypass 预匹配直通需要 sing-box 1.13 及以上版本（当前检测到 {detectedVersion}）。"
+             : $"action=bypass pre-match rules require sing-box >= 1.13 (detected {detectedVersion}).";
+
+    public static string MsgSingboxVersionTooOldForDnsMode(string detectedVersion) =>
+        IsZh ? $"显式 TUN dns_mode 需要 sing-box 1.14 及以上版本（当前检测到 {detectedVersion}）。"
+             : $"Explicit TUN dns_mode requires sing-box >= 1.14 (detected {detectedVersion}).";
+
     public static string MsgSingboxVersionUnknownForMac =>
         IsZh ? "未能解析当前 sing-box 版本号，请确认内核版本 ≥ 1.14 以支持 include_mac_address。"
              : "Could not parse installed sing-box version; ensure sing-box >= 1.14 for include_mac_address.";
+
+    public static string MsgSingboxConfigCheckFailed(string detail) =>
+        IsZh ? $"候选配置未通过 sing-box check 预检，已保留原运行实例：{detail}"
+             : $"Candidate configuration failed 'sing-box check' preflight (existing instance preserved): {detail}";
 
     public static string MsgInvalidRouteExcludeAddressSet(string tag, string reason) =>
         IsZh ? $"无效的 TUN 排除 IP 规则集 '{tag}'：{reason}"

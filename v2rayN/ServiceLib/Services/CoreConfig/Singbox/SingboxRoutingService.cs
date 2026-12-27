@@ -129,7 +129,6 @@ public partial class CoreConfigSingboxService
             routingRules = routingRules.Where(it => it.Enabled && it.RuleType != ERuleType.DNS).ToList();
 
             var disableDnsHijack = string.Equals(_config.TunModeItem.DnsMode, "disabled", StringComparison.OrdinalIgnoreCase);
-            var enableBridge = context.IsTunEnabled && _config.TunModeItem.EnableBridge;
 
             if (!disableDnsHijack)
             {
@@ -219,10 +218,6 @@ public partial class CoreConfigSingboxService
                 }
             }
 
-            TryAddBridgeRule(new()
-            {
-                clash_mode = nameof(ERuleMode.Direct),
-            });
             _coreConfig.route.rules.Add(new()
             {
                 outbound = Global.DirectTag,
@@ -235,9 +230,12 @@ public partial class CoreConfigSingboxService
             });
 
             var sniffingEnabled = _config.Inbound.First().SniffingEnabled;
-            if (sniffingEnabled || enableBridge)
+            if (sniffingEnabled)
             {
-                // Pre-match: protocol and domain may be incomplete or missing.
+                // Pre-match: protocol and domain may be incomplete or missing before sniff.
+                // Once any rule depends on sniffed protocol/domain, stop hoisting as soon as a
+                // subsequent rule (even IP/port-only) targets a different outbound so it cannot
+                // prematurely hijack connections before sniff runs.
                 var hasIncompleteRule = false;
                 var incompleteRuleOutbound = string.Empty;
 
@@ -245,20 +243,11 @@ public partial class CoreConfigSingboxService
                 {
                     var mayBeIncomplete = rule.Protocol?.Count > 0 || rule.Domain?.Count > 0;
                     var outboundTag = GenRoutingUserRuleOutbound(rule.OutboundTag ?? Global.ProxyTag);
-                    if (sniffingEnabled && hasIncompleteRule && mayBeIncomplete && incompleteRuleOutbound != outboundTag)
+                    if (hasIncompleteRule && incompleteRuleOutbound != outboundTag)
                     {
                         break;
                     }
-                    var conditionRule = GenRoutingUserRule(rule, outboundTag);
-                    if (enableBridge
-                        && rule.OutboundTag == Global.DirectTag
-                        && conditionRule != null
-                        && _coreConfig.route.rules.LastOrDefault() == conditionRule)
-                    {
-                        _coreConfig.route.rules.RemoveAt(_coreConfig.route.rules.Count - 1);
-                        TryAddBridgeRule(conditionRule);
-                        _coreConfig.route.rules.Add(conditionRule);
-                    }
+                    GenRoutingUserRule(rule, outboundTag);
                     if (mayBeIncomplete)
                     {
                         hasIncompleteRule = true;
@@ -331,32 +320,6 @@ public partial class CoreConfigSingboxService
             else
             {
                 _coreConfig.route.final = GenRoutingUserRuleOutbound(finalOutboundTag);
-            }
-
-            void TryAddBridgeRule(Rule4Sbox rule)
-            {
-                if (!enableBridge)
-                {
-                    return;
-                }
-                // only L3 inbound (TUN, WireGuard...) supports bridge forwarding
-                // resolve for fakeip dest, and only affects fakeip dest
-                var resolveFakeipRule = JsonUtils.DeepCopy(rule);
-                resolveFakeipRule.inbound = ["tun"];
-                resolveFakeipRule.outbound = null;
-                resolveFakeipRule.action = "resolve";
-                var bridgeRule = JsonUtils.DeepCopy(rule);
-                bridgeRule.inbound = ["tun"];
-                bridgeRule.action = null;
-                var preferredBy = bridgeRule.preferred_by ?? [];
-                if (!preferredBy.Contains(Global.SingboxBridgeTag))
-                {
-                    preferredBy.Add(Global.SingboxBridgeTag);
-                }
-                bridgeRule.preferred_by = preferredBy;
-                bridgeRule.outbound = Global.SingboxBridgeTag;
-                _coreConfig.route.rules.Add(resolveFakeipRule);
-                _coreConfig.route.rules.Add(bridgeRule);
             }
         }
         catch (Exception ex)

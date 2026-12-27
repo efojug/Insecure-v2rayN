@@ -1,4 +1,8 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
+using System.IO.Compression;
+using CliWrap;
+using CliWrap.Buffered;
 
 namespace ServiceLib.Models.CoreConfigs;
 
@@ -8,10 +12,13 @@ namespace ServiceLib.Models.CoreConfigs;
 /// </summary>
 public sealed record LinuxTunOptions
 {
-    public List<string>? IncludeInterface { get; init; }
-    public List<string>? IncludeMacAddress { get; init; }
-    public List<string>? RouteExcludeAddressSet { get; init; }
-    public List<Rule4Sbox>? PreMatchBypassRules { get; init; }
+    public string TunInterfaceName { get; init; } = "singbox_tun";
+    public bool DualStack { get; init; }
+    public IReadOnlyList<string>? IncludeInterface { get; init; }
+    public IReadOnlyList<string>? IncludeMacAddress { get; init; }
+    public IReadOnlyList<string>? RouteExcludeAddressSet { get; init; }
+    public IReadOnlyDictionary<string, Ruleset4Sbox>? VerifiedExcludeRulesets { get; init; }
+    public IReadOnlyList<Rule4Sbox>? PreMatchBypassRules { get; init; }
     public string? BridgeNotifySocketPath { get; init; }
     public string? LocalSrssDir { get; init; }
 }
@@ -20,9 +27,14 @@ public static partial class LinuxTunValidator
 {
     public const string DefaultBridgeNotifySocketPath = "/run/v2rayn-bridge/notify.sock";
     public const string BridgeNotifySocketEnvVar = "V2RAYN_LINUX_BRIDGE_NOTIFY_SOCKET";
+    public const string DefaultTunInterfaceName = "singbox_tun";
 
-    private static readonly Version _minMacFilterVersion = new(1, 14);
-    private static readonly ConcurrentDictionary<string, (DateTime LastWriteUtc, Version? ParsedVersion)> _versionCache = new(StringComparer.Ordinal);
+    private const string DisabledRuleCommentPrefix = "# disabled:";
+    private static readonly SemanticVersion _minBypassVersion = new(1, 13, 0);
+    private static readonly SemanticVersion _minMacAndDnsModeVersion = new(1, 14, 0);
+
+    private static readonly ConcurrentDictionary<string, (long Length, DateTime LastWriteUtc, DateTime ExeWriteUtc, bool IsValid, string Reason)> _srsDecompileCache =
+        new(StringComparer.Ordinal);
 
     [GeneratedRegex(@"sing-box\s+version\s+v?(?<maj>\d+)\.(?<min>\d+)(?:\.(?<pat>\d+))?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SingboxVersionRegex();
@@ -35,33 +47,76 @@ public static partial class LinuxTunValidator
         NodeValidatorResult validatorResult,
         bool hasIndependentPreCore,
         Version? singboxVersionOverride = null,
-        string? localSrssDirOverride = null)
+        string? localSrssDirOverride = null,
+        string? singboxExePathOverride = null)
     {
-        var tun = context.AppConfig.TunModeItem;
-        if (!context.IsLinux || !tun.EnableTun || !tun.AutoRedirect)
+        // Execute on ThreadPool to guarantee immunity against single-threaded UI SynchronizationContext deadlocks
+        // even when external callers invoke this synchronous entry point directly on a UI thread.
+        return Task.Run(() => ValidateAndBuildSnapshotAsync(
+                context,
+                validatorResult,
+                hasIndependentPreCore,
+                singboxVersionOverride,
+                localSrssDirOverride,
+                singboxExePathOverride))
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    public static async Task<CoreConfigContext> ValidateAndBuildSnapshotAsync(
+        CoreConfigContext context,
+        NodeValidatorResult validatorResult,
+        bool hasIndependentPreCore,
+        Version? singboxVersionOverride = null,
+        string? localSrssDirOverride = null,
+        string? singboxExePathOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        // Isolate AppConfig immediately so concurrent/subsequent mutations on live Config cannot desynchronize
+        // validated LinuxTunOptions, generated TUN JSON, and LinuxBridgeNotifier payloads.
+        var isolatedAppConfig = JsonUtils.DeepCopy(context.AppConfig);
+        var isolatedContext = context with { AppConfig = isolatedAppConfig, LinuxTunOptions = null };
+        var tun = isolatedAppConfig.TunModeItem;
+
+        if (!isolatedContext.IsLinux || !tun.EnableTun || !tun.AutoRedirect)
         {
-            return context with { LinuxTunOptions = null };
+            return isolatedContext;
         }
 
         if (hasIndependentPreCore
-            || !context.IsTunEnabled
-            || context.RunCoreType != ECoreType.sing_box
-            || context.Node.ConfigType == EConfigType.Custom)
+            || !isolatedContext.IsTunEnabled
+            || isolatedContext.RunCoreType != ECoreType.sing_box
+            || isolatedContext.Node.ConfigType == EConfigType.Custom)
         {
             validatorResult.Warnings.Add(LinuxAutoRedirectTexts.MsgAutoRedirectSkippedPreCore);
-            return context with { LinuxTunOptions = null };
+            return isolatedContext;
         }
 
-        if (TryDetectRoutingMarkConflict(context, out var markConflictSource))
+        if (TryDetectRoutingMarkConflict(isolatedContext, out var markConflictSource))
         {
             validatorResult.Errors.Add(LinuxAutoRedirectTexts.MsgAutoRedirectRoutingMarkConflict(markConflictSource!));
-            return context with { LinuxTunOptions = null };
+            return isolatedContext;
         }
 
-        if (context.FullConfigTemplate is { Enabled: true } && !context.FullConfigTemplate.TunConfig.IsNullOrEmpty())
+        if (isolatedContext.FullConfigTemplate is { Enabled: true } && !isolatedContext.FullConfigTemplate.TunConfig.IsNullOrEmpty())
         {
+            // Verify non-empty Full TUN template parses as a JSON object; malformed template must error out early.
+            try
+            {
+                if (JsonNode.Parse(isolatedContext.FullConfigTemplate.TunConfig) is not JsonObject)
+                {
+                    validatorResult.Errors.Add(ResUI.FailedGenDefaultConfiguration);
+                    return isolatedContext;
+                }
+            }
+            catch
+            {
+                validatorResult.Errors.Add(ResUI.FailedGenDefaultConfiguration);
+                return isolatedContext;
+            }
+
             validatorResult.Warnings.Add(LinuxAutoRedirectTexts.MsgAutoRedirectFullTemplateWarning);
-            return context with { LinuxTunOptions = null };
+            return isolatedContext;
         }
 
         if (!tun.AutoRoute)
@@ -74,21 +129,35 @@ public static partial class LinuxTunValidator
             validatorResult.Errors.Add(ifError!);
         }
 
+        var effectiveVersion = ResolveEffectiveSingboxVersion(isolatedContext.CoreVersion, singboxVersionOverride);
+
         if (!TryNormalizeMacAddresses(tun.IncludeMacAddress, out var includeMacs, out var macError))
         {
             validatorResult.Errors.Add(macError!);
         }
         else if (includeMacs is { Count: > 0 })
         {
-            ValidateSingboxMacCapability(singboxVersionOverride, validatorResult);
+            ValidateSingboxMacCapability(effectiveVersion, validatorResult);
         }
 
-        if (!TryValidateRouteExcludeAddressSets(
+        if (!string.IsNullOrEmpty(tun.DnsMode)
+            && !string.Equals(tun.DnsMode, Global.TunDnsModeDefault, StringComparison.OrdinalIgnoreCase)
+            && !effectiveVersion.Equals(SemanticVersion.Zero)
+            && effectiveVersion < _minMacAndDnsModeVersion)
+        {
+            validatorResult.Errors.Add(LinuxAutoRedirectTexts.MsgSingboxVersionTooOldForDnsMode(effectiveVersion.ToStandardVersionString()));
+        }
+
+        var resolveRealSingboxExe = singboxExePathOverride is not null || singboxVersionOverride is null;
+        var (setsOk, excludeSets, verifiedExcludeMap, setError) = await ValidateRouteExcludeAddressSetsCoreAsync(
                 tun.RouteExcludeAddressSet,
-                context.RoutingItem,
+                isolatedContext.RoutingItem,
                 localSrssDirOverride,
-                out var excludeSets,
-                out var setError))
+                singboxExePathOverride,
+                resolveRealSingboxExe,
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (!setsOk)
         {
             validatorResult.Errors.Add(setError!);
         }
@@ -97,12 +166,18 @@ public static partial class LinuxTunValidator
         if (!TryBuildPreMatchBypassRules(
                 tun.PreMatchBypassRules,
                 dnsHijackEnabled,
-                context.RoutingItem,
+                isolatedContext.RoutingItem,
                 out var bypassRules,
                 validatorResult.Warnings,
                 out var bypassError))
         {
             validatorResult.Errors.Add(bypassError!);
+        }
+        else if (bypassRules is { Count: > 0 }
+                 && !effectiveVersion.Equals(SemanticVersion.Zero)
+                 && effectiveVersion < _minBypassVersion)
+        {
+            validatorResult.Errors.Add(LinuxAutoRedirectTexts.MsgSingboxVersionTooOldForBypass(effectiveVersion.ToStandardVersionString()));
         }
 
         if (!TryNormalizeBridgeSocketPath(tun.BridgeNotifySocketPath, out var socketPath, out var socketError))
@@ -112,21 +187,138 @@ public static partial class LinuxTunValidator
 
         if (!validatorResult.Success)
         {
-            return context with { LinuxTunOptions = null };
+            return isolatedContext;
         }
 
-        return context with
+        IReadOnlyDictionary<string, Ruleset4Sbox>? immutableExcludeMap = null;
+        if (verifiedExcludeMap is { Count: > 0 })
+        {
+            var clonedDict = new Dictionary<string, Ruleset4Sbox>(verifiedExcludeMap.Count, StringComparer.Ordinal);
+            foreach (var (k, v) in verifiedExcludeMap)
+            {
+                clonedDict[k] = JsonUtils.DeepCopy(v);
+            }
+            immutableExcludeMap = new ReadOnlyDictionary<string, Ruleset4Sbox>(clonedDict);
+        }
+
+        IReadOnlyList<Rule4Sbox>? immutableBypassRules = bypassRules is { Count: > 0 }
+            ? Array.AsReadOnly(bypassRules.Select(r => JsonUtils.DeepCopy(r)).ToArray())
+            : null;
+
+        return isolatedContext with
         {
             LinuxTunOptions = new LinuxTunOptions
             {
-                IncludeInterface = includeInterfaces,
-                IncludeMacAddress = includeMacs,
-                RouteExcludeAddressSet = excludeSets,
-                PreMatchBypassRules = bypassRules,
+                TunInterfaceName = DefaultTunInterfaceName,
+                DualStack = tun.EnableIPv6Address,
+                IncludeInterface = includeInterfaces is { Count: > 0 } ? Array.AsReadOnly(includeInterfaces.ToArray()) : null,
+                IncludeMacAddress = includeMacs is { Count: > 0 } ? Array.AsReadOnly(includeMacs.ToArray()) : null,
+                RouteExcludeAddressSet = excludeSets is { Count: > 0 } ? Array.AsReadOnly(excludeSets.ToArray()) : null,
+                VerifiedExcludeRulesets = immutableExcludeMap,
+                PreMatchBypassRules = immutableBypassRules,
                 BridgeNotifySocketPath = socketPath,
                 LocalSrssDir = localSrssDirOverride,
             },
         };
+    }
+
+    public static bool VerifyFinalLinuxTunCandidateJson(string? jsonContent, LinuxTunOptions expected, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(jsonContent))
+        {
+            error = "generated configuration JSON is empty";
+            return false;
+        }
+
+        JsonObject? root;
+        try
+        {
+            root = JsonNode.Parse(jsonContent) as JsonObject;
+        }
+        catch (Exception ex)
+        {
+            error = $"generated configuration is not valid JSON: {ex.Message}";
+            return false;
+        }
+
+        if (root is null)
+        {
+            error = "generated configuration root is not a JSON object";
+            return false;
+        }
+
+        var inbounds = root["inbounds"] as JsonArray;
+        var tunNodes = inbounds?
+            .OfType<JsonObject>()
+            .Where(i => string.Equals(i["type"]?.GetValue<string>(), "tun", StringComparison.OrdinalIgnoreCase))
+            .ToList() ?? [];
+
+        if (tunNodes.Count != 1)
+        {
+            error = $"expected exactly 1 TUN inbound, found {tunNodes.Count}";
+            return false;
+        }
+
+        var tunObj = tunNodes[0];
+        var ifName = tunObj["interface_name"]?.GetValue<string>();
+        if (!string.Equals(ifName, expected.TunInterfaceName, StringComparison.Ordinal))
+        {
+            error = $"TUN interface_name mismatch (expected '{expected.TunInterfaceName}', got '{ifName}')";
+            return false;
+        }
+
+        if (tunObj["auto_route"]?.GetValue<bool>() != true || tunObj["auto_redirect"]?.GetValue<bool>() != true)
+        {
+            error = "TUN inbound requires both auto_route=true and auto_redirect=true";
+            return false;
+        }
+
+        var addrCount = (tunObj["address"] as JsonArray)?.Count ?? 0;
+        var expectedAddrCount = expected.DualStack ? 2 : 1;
+        if (addrCount != expectedAddrCount)
+        {
+            error = $"TUN address family count mismatch (expected {expectedAddrCount}, got {addrCount})";
+            return false;
+        }
+
+        if (expected.RouteExcludeAddressSet is { Count: > 0 })
+        {
+            var routeObj = root["route"] as JsonObject;
+            var ruleSetArr = routeObj?["rule_set"] as JsonArray ?? [];
+            var ruleSetsByTag = ruleSetArr
+                .OfType<JsonObject>()
+                .Where(o => !string.IsNullOrEmpty(o["tag"]?.GetValue<string>()))
+                .ToDictionary(o => o["tag"]!.GetValue<string>(), o => o, StringComparer.Ordinal);
+
+            foreach (var tag in expected.RouteExcludeAddressSet)
+            {
+                if (!ruleSetsByTag.TryGetValue(tag, out var rsObj))
+                {
+                    error = $"missing route.rule_set definition for static exclude tag '{tag}'";
+                    return false;
+                }
+
+                var rsType = rsObj["type"]?.GetValue<string>();
+                if (string.Equals(rsType, "remote", StringComparison.OrdinalIgnoreCase))
+                {
+                    error = $"static TUN exclude tag '{tag}' unexpectedly degraded to remote rule-set";
+                    return false;
+                }
+
+                if (string.Equals(rsType, "local", StringComparison.OrdinalIgnoreCase))
+                {
+                    var rsPath = rsObj["path"]?.GetValue<string>();
+                    if (string.IsNullOrWhiteSpace(rsPath) || !Path.IsPathRooted(rsPath) || !File.Exists(rsPath))
+                    {
+                        error = $"static TUN exclude local file for '{tag}' is not an existing rooted path: '{rsPath}'";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
     }
 
     public static bool TryNormalizeBridgeSocketPath(string? rawPath, out string? normalizedPath, out string? error)
@@ -304,13 +496,52 @@ public static partial class LinuxTunValidator
         RoutingItem? routingItem,
         string? localSrssDirOverride,
         out List<string>? normalizedTags,
-        out string? error)
+        out string? error,
+        string? singboxExePathOverride = null)
     {
-        normalizedTags = null;
-        error = null;
+        var (ok, tags, _, err) = Task.Run(() => ValidateRouteExcludeAddressSetsCoreAsync(
+                rawTags,
+                routingItem,
+                localSrssDirOverride,
+                singboxExePathOverride,
+                resolveRealSingboxExe: true,
+                CancellationToken.None))
+            .GetAwaiter()
+            .GetResult();
+        normalizedTags = tags;
+        error = err;
+        return ok;
+    }
+
+    public static async Task<(bool Success, List<string>? NormalizedTags, string? Error)> TryValidateRouteExcludeAddressSetsAsync(
+        IEnumerable<string>? rawTags,
+        RoutingItem? routingItem,
+        string? localSrssDirOverride = null,
+        string? singboxExePathOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (ok, tags, _, err) = await ValidateRouteExcludeAddressSetsCoreAsync(
+                rawTags,
+                routingItem,
+                localSrssDirOverride,
+                singboxExePathOverride,
+                resolveRealSingboxExe: true,
+                cancellationToken)
+            .ConfigureAwait(false);
+        return (ok, tags, err);
+    }
+
+    private static async Task<(bool Success, List<string>? NormalizedTags, Dictionary<string, Ruleset4Sbox>? VerifiedMap, string? Error)> ValidateRouteExcludeAddressSetsCoreAsync(
+        IEnumerable<string>? rawTags,
+        RoutingItem? routingItem,
+        string? localSrssDirOverride,
+        string? singboxExePathOverride,
+        bool resolveRealSingboxExe,
+        CancellationToken cancellationToken)
+    {
         if (rawTags is null)
         {
-            return true;
+            return (true, null, null, null);
         }
 
         var tokens = new List<string>();
@@ -330,11 +561,17 @@ public static partial class LinuxTunValidator
 
         if (tokens.Count == 0)
         {
-            return true;
+            return (true, null, null, null);
         }
 
-        var customRulesets = LoadCustomRulesets(routingItem);
+        if (!TryLoadRawCustomRulesetNodes(routingItem, out var customNodesByTag, out var loadErr))
+        {
+            return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet("*", loadErr!));
+        }
+
         var localSrssDir = localSrssDirOverride ?? Utils.GetBinPath("srss");
+        var singboxExe = ResolveSingboxExePath(singboxExePathOverride, resolveRealSingboxExe);
+        var verifiedMap = new Dictionary<string, Ruleset4Sbox>(tokens.Count, StringComparer.Ordinal);
 
         foreach (var tag in tokens)
         {
@@ -342,131 +579,524 @@ public static partial class LinuxTunValidator
                 || tag.EndsWith(".srs", StringComparison.OrdinalIgnoreCase)
                 || tag.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             {
-                error = LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
+                return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
                     tag,
-                    "expected a rule-set tag, not a file path, CIDR, or prefix expression");
-                return false;
+                    "expected a rule-set tag, not a file path, CIDR, or prefix expression"));
             }
 
             if (IPAddress.TryParse(tag, out _) || tag.StartsWith("geosite", StringComparison.OrdinalIgnoreCase))
             {
-                error = LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
+                return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
                     tag,
-                    "GeoSite or raw IP/domain cannot be used in route_exclude_address_set");
-                return false;
+                    "GeoSite or raw IP/domain cannot be used in route_exclude_address_set"));
             }
 
-            var custom = customRulesets.FirstOrDefault(r => string.Equals(r.tag, tag, StringComparison.Ordinal));
-            if (custom is not null)
+            if (customNodesByTag.TryGetValue(tag, out var customObj))
             {
-                if (!IsVerifiedIpCustomRuleset(custom, out var customReason))
+                var (customOk, resolvedSet, customReason) = await ValidateAndResolveCustomIpRulesetAsync(
+                        tag,
+                        customObj,
+                        singboxExe,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (!customOk || resolvedSet is null)
                 {
-                    error = LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(tag, customReason);
-                    return false;
+                    return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(tag, customReason));
                 }
+
+                verifiedMap[tag] = resolvedSet;
                 continue;
             }
 
             if (!SrsFileHelper.TryGetManagedSrsPath(localSrssDir, tag, out var srsPath) || !File.Exists(srsPath))
             {
-                error = LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
+                return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(
                     tag,
-                    "tag is neither defined in custom rule-sets nor present as a verified local .srs file");
+                    "tag is neither defined in custom rule-sets nor present as a verified local .srs file"));
+            }
+
+            var canonicalSrsPath = Path.GetFullPath(srsPath);
+            var (srsOk, srsReason) = await ValidateBinarySrsFileAsync(canonicalSrsPath, singboxExe, cancellationToken)
+                .ConfigureAwait(false);
+            if (!srsOk)
+            {
+                return (false, null, null, LinuxAutoRedirectTexts.MsgInvalidRouteExcludeAddressSet(tag, srsReason));
+            }
+
+            verifiedMap[tag] = new Ruleset4Sbox
+            {
+                tag = tag,
+                type = "local",
+                format = "binary",
+                path = canonicalSrsPath,
+            };
+        }
+
+        return (true, tokens, verifiedMap, null);
+    }
+
+    private static bool TryLoadRawCustomRulesetNodes(
+        RoutingItem? routingItem,
+        out Dictionary<string, JsonObject> nodesByTag,
+        out string? error)
+    {
+        nodesByTag = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+        error = null;
+        if (routingItem is null || routingItem.CustomRulesetPath4Singbox.IsNullOrEmpty())
+        {
+            return true;
+        }
+
+        var rawPath = routingItem.CustomRulesetPath4Singbox;
+        string? content = null;
+        if (File.Exists(rawPath))
+        {
+            content = File.ReadAllText(rawPath);
+        }
+        else
+        {
+            var cfgPath = Utils.GetConfigPath(rawPath);
+            content = File.Exists(cfgPath)
+                ? File.ReadAllText(cfgPath)
+                : EmbedUtils.LoadResource(rawPath);
+        }
+
+        if (content.IsNullOrEmpty())
+        {
+            return true;
+        }
+
+        JsonArray? arr;
+        try
+        {
+            arr = JsonNode.Parse(content) as JsonArray;
+        }
+        catch (Exception ex)
+        {
+            error = $"custom rule-set JSON is malformed: {ex.Message}";
+            return false;
+        }
+
+        if (arr is null)
+        {
+            error = "custom rule-set JSON root must be an array";
+            return false;
+        }
+
+        foreach (var item in arr)
+        {
+            if (item is not JsonObject obj)
+            {
+                continue;
+            }
+            var tag = obj["tag"]?.GetValue<string>()?.Trim();
+            if (string.IsNullOrEmpty(tag))
+            {
+                continue;
+            }
+            if (!nodesByTag.TryAdd(tag, obj))
+            {
+                error = $"duplicate rule-set tag '{tag}' in custom rule-set file";
                 return false;
             }
         }
 
-        normalizedTags = tokens;
         return true;
     }
 
-    private static List<Ruleset4Sbox> LoadCustomRulesets(RoutingItem? routingItem)
+    private static async Task<(bool Success, Ruleset4Sbox? Resolved, string Reason)> ValidateAndResolveCustomIpRulesetAsync(
+        string tag,
+        JsonObject rawRuleset,
+        string? singboxExe,
+        CancellationToken cancellationToken)
     {
-        if (routingItem is null || routingItem.CustomRulesetPath4Singbox.IsNullOrEmpty())
+        var type = rawRuleset["type"]?.GetValue<string>()?.Trim();
+        if (string.Equals(type, "inline", StringComparison.OrdinalIgnoreCase))
         {
-            return [];
-        }
-
-        var content = File.Exists(routingItem.CustomRulesetPath4Singbox)
-            ? File.ReadAllText(routingItem.CustomRulesetPath4Singbox)
-            : EmbedUtils.LoadResource(routingItem.CustomRulesetPath4Singbox);
-        if (content.IsNullOrEmpty())
-        {
-            return [];
-        }
-
-        return (JsonUtils.Deserialize<List<Ruleset4Sbox>>(content) ?? [])
-            .Where(t => !string.IsNullOrEmpty(t.tag) && !string.IsNullOrEmpty(t.type))
-            .ToList();
-    }
-
-    private static bool IsVerifiedIpCustomRuleset(Ruleset4Sbox ruleset, out string reason)
-    {
-        reason = string.Empty;
-        if (string.Equals(ruleset.type, "inline", StringComparison.OrdinalIgnoreCase))
-        {
-            if (ruleset.rules is not { Count: > 0 })
+            foreach (var (propName, propVal) in rawRuleset)
             {
-                reason = "inline rule-set has no rules";
-                return false;
+                if (propVal is null)
+                {
+                    continue;
+                }
+                if (propName is not ("tag" or "type" or "rules"))
+                {
+                    return (false, null, $"inline rule-set contains unsupported property '{propName}'");
+                }
             }
 
-            var hasIpCidr = false;
-            foreach (var r in ruleset.rules)
+            if (!ValidatePureIpRulesJsonArray(rawRuleset["rules"], out var normalizedRules, out var reason))
             {
-                if (r.domain is { Count: > 0 }
-                    || r.domain_suffix is { Count: > 0 }
-                    || r.domain_keyword is { Count: > 0 }
-                    || r.domain_regex is { Count: > 0 }
-                    || r.geosite is { Count: > 0 })
-                {
-                    reason = "inline rule-set contains domain rules, which cannot be used in route_exclude_address_set";
-                    return false;
-                }
+                return (false, null, reason);
+            }
 
-                if (r.ip_cidr is { Count: > 0 })
+            return (true, new Ruleset4Sbox
+            {
+                tag = tag,
+                type = "inline",
+                rules = normalizedRules,
+            }, string.Empty);
+        }
+
+        if (string.Equals(type, "local", StringComparison.OrdinalIgnoreCase))
+        {
+            var format = rawRuleset["format"]?.GetValue<string>()?.Trim().ToLowerInvariant();
+            var rawPath = rawRuleset["path"]?.GetValue<string>()?.Trim();
+            if (string.IsNullOrEmpty(format) || string.IsNullOrEmpty(rawPath))
+            {
+                return (false, null, "local rule-set is missing format or path");
+            }
+
+            if (format is not ("source" or "binary"))
+            {
+                return (false, null, $"unsupported local rule-set format '{format}' (expected 'source' or 'binary')");
+            }
+
+            string? resolvedPath = null;
+            if (Path.IsPathRooted(rawPath))
+            {
+                var full = Path.GetFullPath(rawPath);
+                if (File.Exists(full))
                 {
-                    foreach (var cidr in r.ip_cidr)
+                    resolvedPath = full;
+                }
+            }
+            else
+            {
+                var inConfigDir = Path.GetFullPath(Utils.GetConfigPath(rawPath));
+                if (File.Exists(inConfigDir))
+                {
+                    resolvedPath = inConfigDir;
+                }
+                else
+                {
+                    var inBinConfigDir = Path.GetFullPath(Utils.GetBinConfigPath(rawPath));
+                    if (File.Exists(inBinConfigDir))
                     {
-                        if (!TryParseNonWildcardCidr(cidr, allowWildcard: false, out _))
+                        resolvedPath = inBinConfigDir;
+                    }
+                    else
+                    {
+                        var inCwd = Path.GetFullPath(rawPath);
+                        if (File.Exists(inCwd))
                         {
-                            reason = $"invalid or wildcard ip_cidr '{cidr}' in inline rule-set";
-                            return false;
+                            resolvedPath = inCwd;
                         }
                     }
-                    hasIpCidr = true;
                 }
             }
 
-            if (!hasIpCidr)
+            if (string.IsNullOrEmpty(resolvedPath))
             {
-                reason = "inline rule-set does not contain any ip_cidr entries";
-                return false;
+                return (false, null, $"local rule-set file not found: '{rawPath}'");
             }
 
-            return true;
+            if (format == "source")
+            {
+                if (!ValidatePureIpSourceRulesetFile(resolvedPath, out var srcReason))
+                {
+                    return (false, null, srcReason);
+                }
+            }
+            else
+            {
+                var (binOk, binReason) = await ValidateBinarySrsFileAsync(resolvedPath, singboxExe, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!binOk)
+                {
+                    return (false, null, binReason);
+                }
+            }
+
+            return (true, new Ruleset4Sbox
+            {
+                tag = tag,
+                type = "local",
+                format = format,
+                path = resolvedPath,
+            }, string.Empty);
         }
 
-        if (string.Equals(ruleset.type, "local", StringComparison.OrdinalIgnoreCase))
+        return (false, null, $"rule-set type '{type}' is not supported for static TUN kernel exclusion (use verified local or inline pure-IP rule-sets)");
+    }
+
+    public static bool ValidatePureIpSourceRulesetFile(string fullPath, out string reason)
+    {
+        reason = string.Empty;
+        try
         {
-            if (string.IsNullOrWhiteSpace(ruleset.format) || string.IsNullOrWhiteSpace(ruleset.path))
+            var json = File.ReadAllText(fullPath);
+            if (JsonNode.Parse(json) is not JsonObject rootObj)
             {
-                reason = "local rule-set is missing format or path";
+                reason = "source rule-set JSON root must be an object";
                 return false;
             }
 
-            var resolvedPath = File.Exists(ruleset.path) ? ruleset.path : Utils.GetConfigPath(ruleset.path);
-            if (!File.Exists(resolvedPath))
+            return ValidatePureIpRulesJsonArray(rootObj["rules"], out _, out reason);
+        }
+        catch (Exception ex)
+        {
+            reason = $"failed to parse source rule-set JSON: {ex.Message}";
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     Enforces a strict whitelist on rule-set rules used for <c>route_exclude_address_set</c>:
+    ///     every rule must contain ONLY valid non-wildcard destination <c>ip_cidr</c> (string or string array)
+    ///     and optional <c>"type": "default"</c>. Ports, sources, domains, <c>invert</c>, nested logical rules,
+    ///     and unknown fields are rejected because sing-box ignores them when building static firewall IP sets.
+    /// </summary>
+    public static bool ValidatePureIpRulesJsonArray(JsonNode? rulesNode, out List<Rule4Sbox> normalizedRules, out string reason)
+    {
+        normalizedRules = [];
+        reason = string.Empty;
+
+        if (rulesNode is not JsonArray rulesArr || rulesArr.Count == 0)
+        {
+            reason = "rule-set has no rules";
+            return false;
+        }
+
+        var ruleIdx = 0;
+        foreach (var entry in rulesArr)
+        {
+            ruleIdx++;
+            if (entry is not JsonObject ruleObj)
             {
-                reason = $"local rule-set file not found: '{ruleset.path}'";
+                reason = $"rule #{ruleIdx} is not a JSON object";
+                return false;
+            }
+
+            var cidrs = new List<string>();
+            foreach (var (propName, propVal) in ruleObj)
+            {
+                if (propVal is null)
+                {
+                    continue;
+                }
+
+                if (string.Equals(propName, "type", StringComparison.Ordinal))
+                {
+                    var ruleType = (propVal as JsonValue)?.TryGetValue<string>(out var s) == true ? s : null;
+                    if (!string.Equals(ruleType, "default", StringComparison.Ordinal))
+                    {
+                        reason = $"rule #{ruleIdx} uses unsupported rule type '{ruleType}' (logical rules cannot be used in route_exclude_address_set)";
+                        return false;
+                    }
+                    continue;
+                }
+
+                if (string.Equals(propName, "ip_cidr", StringComparison.Ordinal))
+                {
+                    if (propVal is JsonValue singleVal && singleVal.TryGetValue<string>(out var singleCidr))
+                    {
+                        var trimmed = singleCidr?.Trim() ?? string.Empty;
+                        if (!TryParseStrictCidr(trimmed, allowWildcard: false, out var canonical, out _))
+                        {
+                            reason = $"rule #{ruleIdx} contains invalid or wildcard ip_cidr '{singleCidr}'";
+                            return false;
+                        }
+                        cidrs.Add(canonical);
+                    }
+                    else if (propVal is JsonArray cidrArr)
+                    {
+                        foreach (var cidrNode in cidrArr)
+                        {
+                            if (cidrNode is not JsonValue cv || !cv.TryGetValue<string>(out var rawCidr))
+                            {
+                                reason = $"rule #{ruleIdx} contains non-string ip_cidr element";
+                                return false;
+                            }
+                            var trimmed = rawCidr?.Trim() ?? string.Empty;
+                            if (!TryParseStrictCidr(trimmed, allowWildcard: false, out var canonical, out _))
+                            {
+                                reason = $"rule #{ruleIdx} contains invalid or wildcard ip_cidr '{rawCidr}'";
+                                return false;
+                            }
+                            cidrs.Add(canonical);
+                        }
+                    }
+                    else
+                    {
+                        reason = $"rule #{ruleIdx} has malformed ip_cidr field";
+                        return false;
+                    }
+                    continue;
+                }
+
+                // Reject port, port_range, source_ip_cidr, domain*, invert, network, protocol, rules, and any unknown condition.
+                reason = $"rule #{ruleIdx} contains '{propName}', which sing-box ignores when extracting static IP sets for route_exclude_address_set (only pure destination ip_cidr rules are allowed; use Pre-Match Bypass or L2 bridge rules instead)";
+                return false;
+            }
+
+            if (cidrs.Count == 0)
+            {
+                reason = $"rule #{ruleIdx} does not contain any destination ip_cidr entries";
+                return false;
+            }
+
+            normalizedRules.Add(new Rule4Sbox { ip_cidr = cidrs });
+        }
+
+        return true;
+    }
+
+    public static bool VerifySrsBinaryHeaderAndZlib(string fullPath, out string reason)
+    {
+        reason = string.Empty;
+        try
+        {
+            using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (fs.Length < 8)
+            {
+                reason = "corrupted .srs file (too small)";
+                return false;
+            }
+
+            Span<byte> header = stackalloc byte[4];
+            if (fs.Read(header) != 4
+                || header[0] != (byte)'S'
+                || header[1] != (byte)'R'
+                || header[2] != (byte)'S')
+            {
+                reason = "corrupted .srs file (invalid SRS magic header)";
+                return false;
+            }
+
+            if (header[3] is < 1 or > 8)
+            {
+                reason = $"unsupported .srs binary version '{header[3]}'";
+                return false;
+            }
+
+            using var zlib = new ZLibStream(fs, CompressionMode.Decompress);
+            var buffer = new byte[8192];
+            long totalRead = 0;
+            const long maxDecompressedBytes = 64L * 1024 * 1024;
+            int read;
+            while ((read = zlib.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                totalRead += read;
+                if (totalRead > maxDecompressedBytes)
+                {
+                    reason = ".srs decompressed payload exceeds safety limit";
+                    return false;
+                }
+            }
+
+            if (totalRead < 2)
+            {
+                reason = "corrupted .srs file (empty compressed rule payload)";
                 return false;
             }
 
             return true;
         }
+        catch (Exception ex)
+        {
+            reason = $"corrupted .srs binary stream: {ex.Message}";
+            return false;
+        }
+    }
 
-        reason = $"rule-set type '{ruleset.type}' is not supported for static TUN kernel exclusion (use verified local or inline IP rule-sets)";
-        return false;
+    private static async Task<(bool IsValid, string Reason)> ValidateBinarySrsFileAsync(
+        string fullPath,
+        string? singboxExe,
+        CancellationToken cancellationToken)
+    {
+        if (!VerifySrsBinaryHeaderAndZlib(fullPath, out var headerReason))
+        {
+            return (false, headerReason);
+        }
+
+        if (string.IsNullOrEmpty(singboxExe) || !File.Exists(singboxExe))
+        {
+            return (true, string.Empty);
+        }
+
+        var fi = new FileInfo(fullPath);
+        var exeMtime = File.GetLastWriteTimeUtc(singboxExe);
+        if (_srsDecompileCache.TryGetValue(fullPath, out var cached)
+            && cached.Length == fi.Length
+            && cached.LastWriteUtc == fi.LastWriteTimeUtc
+            && cached.ExeWriteUtc == exeMtime)
+        {
+            return (cached.IsValid, cached.Reason);
+        }
+
+        var tempJson = Path.Combine(Path.GetTempPath(), $"v2rayn-srs-check-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+
+            var decompileResult = await Cli.Wrap(singboxExe)
+                .WithArguments(["rule-set", "decompile", "-o", tempJson, fullPath])
+                .WithValidation(CommandResultValidation.None)
+                .ExecuteBufferedAsync(cts.Token)
+                .ConfigureAwait(false);
+
+            if (decompileResult.ExitCode != 0 || !File.Exists(tempJson))
+            {
+                var errText = string.IsNullOrWhiteSpace(decompileResult.StandardError)
+                    ? decompileResult.StandardOutput
+                    : decompileResult.StandardError;
+                var failReason = $"sing-box rule-set decompile failed: {errText?.Trim()}";
+                _srsDecompileCache[fullPath] = (fi.Length, fi.LastWriteTimeUtc, exeMtime, false, failReason);
+                return (false, failReason);
+            }
+
+            var isValid = ValidatePureIpSourceRulesetFile(tempJson, out var ruleReason);
+            _srsDecompileCache[fullPath] = (fi.Length, fi.LastWriteTimeUtc, exeMtime, isValid, ruleReason);
+            return (isValid, ruleReason);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, $"failed to inspect .srs rule-set via sing-box: {ex.Message}");
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempJson))
+                {
+                    File.Delete(tempJson);
+                }
+            }
+            catch
+            {
+                // Ignore temp cleanup failure
+            }
+        }
+    }
+
+    private static string? ResolveSingboxExePath(string? overridePath, bool resolveRealSingboxExe)
+    {
+        if (!string.IsNullOrWhiteSpace(overridePath))
+        {
+            return File.Exists(overridePath) ? overridePath : null;
+        }
+
+        if (!resolveRealSingboxExe)
+        {
+            return null;
+        }
+
+        try
+        {
+            var coreInfo = CoreInfoManager.Instance.GetCoreInfo(ECoreType.sing_box);
+            var exe = CoreInfoManager.Instance.GetCoreExecFile(coreInfo, out _);
+            return !string.IsNullOrEmpty(exe) && File.Exists(exe) ? exe : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static bool TryBuildPreMatchBypassRules(
@@ -503,7 +1133,8 @@ public static partial class LinuxTunValidator
                 var net = rawNet?.Trim().ToLowerInvariant();
                 if (string.IsNullOrEmpty(net))
                 {
-                    continue;
+                    error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"rule #{idx}: empty network token");
+                    return false;
                 }
                 if (net is not ("tcp" or "udp"))
                 {
@@ -523,17 +1154,28 @@ public static partial class LinuxTunValidator
 
             // 2. Explicit non-wildcard target IP CIDR(s)
             var dstCidrs = new List<string>();
+            var dstHasV4 = false;
+            var dstHasV6 = false;
             foreach (var rawCidr in item.IpCidr ?? [])
             {
                 var token = rawCidr?.Trim();
                 if (string.IsNullOrEmpty(token))
                 {
-                    continue;
+                    error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"rule #{idx}: empty target ip_cidr entry");
+                    return false;
                 }
-                if (!TryParseNonWildcardCidr(token, allowWildcard: false, out var normalizedCidr))
+                if (!TryParseStrictCidr(token, allowWildcard: false, out var normalizedCidr, out var dstFamily))
                 {
                     error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"rule #{idx}: invalid or wildcard target ip_cidr '{token}'");
                     return false;
+                }
+                if (dstFamily == AddressFamily.InterNetwork)
+                {
+                    dstHasV4 = true;
+                }
+                else if (dstFamily == AddressFamily.InterNetworkV6)
+                {
+                    dstHasV6 = true;
                 }
                 if (!dstCidrs.Contains(normalizedCidr, StringComparer.Ordinal))
                 {
@@ -546,24 +1188,59 @@ public static partial class LinuxTunValidator
                 return false;
             }
 
-            // 3. Optional source_ip_cidr
+            // 3. Optional source_ip_cidr (distinguish null = unrestricted vs explicitly empty/blank = invalid!)
             List<string>? srcCidrs = null;
-            foreach (var rawSrc in item.SourceIpCidr ?? [])
+            var srcHasV4 = false;
+            var srcHasV6 = false;
+            if (item.SourceIpCidr is not null)
             {
-                var token = rawSrc?.Trim();
-                if (string.IsNullOrEmpty(token))
+                if (item.SourceIpCidr.Count == 0)
                 {
-                    continue;
-                }
-                if (!TryParseNonWildcardCidr(token, allowWildcard: false, out var normalizedSrc))
-                {
-                    error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"rule #{idx}: invalid or wildcard source_ip_cidr '{token}'");
+                    error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule(
+                        $"rule #{idx}: source_ip_cidr was specified as empty (omit source restriction or provide valid CIDR)");
                     return false;
                 }
-                srcCidrs ??= [];
-                if (!srcCidrs.Contains(normalizedSrc, StringComparer.Ordinal))
+
+                srcCidrs = [];
+                foreach (var rawSrc in item.SourceIpCidr)
                 {
-                    srcCidrs.Add(normalizedSrc);
+                    var token = rawSrc?.Trim();
+                    if (string.IsNullOrEmpty(token))
+                    {
+                        error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"rule #{idx}: empty source_ip_cidr entry");
+                        return false;
+                    }
+                    if (!TryParseStrictCidr(token, allowWildcard: false, out var normalizedSrc, out var srcFamily))
+                    {
+                        error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"rule #{idx}: invalid or wildcard source_ip_cidr '{token}'");
+                        return false;
+                    }
+                    if (srcFamily == AddressFamily.InterNetwork)
+                    {
+                        srcHasV4 = true;
+                    }
+                    else if (srcFamily == AddressFamily.InterNetworkV6)
+                    {
+                        srcHasV6 = true;
+                    }
+                    if (!srcCidrs.Contains(normalizedSrc, StringComparer.Ordinal))
+                    {
+                        srcCidrs.Add(normalizedSrc);
+                    }
+                }
+
+                var hasFamilyOverlap = (dstHasV4 && srcHasV4) || (dstHasV6 && srcHasV6);
+                if (!hasFamilyOverlap)
+                {
+                    error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule(
+                        $"rule #{idx}: target ip_cidr and source_ip_cidr use incompatible address families (IPv4 vs IPv6) and can never match");
+                    return false;
+                }
+
+                if (dstHasV4 != srcHasV4 || dstHasV6 != srcHasV6)
+                {
+                    warnings?.Add(LinuxAutoRedirectTexts.MsgPreMatchBypassShadowsRuleWarning(
+                        $"rule #{idx} mixes dual-stack and single-family source/target CIDRs; only the overlapping IP family will match"));
                 }
             }
 
@@ -594,7 +1271,8 @@ public static partial class LinuxTunValidator
                 var token = rawRange?.Trim();
                 if (string.IsNullOrEmpty(token))
                 {
-                    continue;
+                    error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"rule #{idx}: empty port_range entry");
+                    return false;
                 }
                 if (!TryNormalizePortRange(token, out var startPort, out var endPort, out var normalizedRange))
                 {
@@ -665,7 +1343,22 @@ public static partial class LinuxTunValidator
         {
             lineNo++;
             var line = rawLine.Trim();
-            if (line.Length == 0 || line.StartsWith('#'))
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            var isEnabled = true;
+            if (line.StartsWith(DisabledRuleCommentPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                isEnabled = false;
+                line = line[DisabledRuleCommentPrefix.Length..].Trim();
+                if (line.Length == 0)
+                {
+                    continue;
+                }
+            }
+            else if (line.StartsWith('#'))
             {
                 continue;
             }
@@ -678,11 +1371,25 @@ public static partial class LinuxTunValidator
                 return false;
             }
 
-            var networks = segments[0].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
-            var dstCidrs = segments[1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+            if (!TrySplitStrictCsv(segments[0], out var networks))
+            {
+                error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"line {lineNo}: invalid or empty protocol list");
+                return false;
+            }
+            if (!TrySplitStrictCsv(segments[1], out var dstCidrs))
+            {
+                error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"line {lineNo}: invalid or empty destination CIDR list");
+                return false;
+            }
+            if (!TrySplitStrictCsv(segments[2], out var rawPorts))
+            {
+                error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"line {lineNo}: invalid or empty port list");
+                return false;
+            }
+
             var ports = new List<int>();
             var portRanges = new List<string>();
-            foreach (var portToken in segments[2].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            foreach (var portToken in rawPorts)
             {
                 if (portToken.Contains('-') || portToken.Contains(':'))
                 {
@@ -700,21 +1407,44 @@ public static partial class LinuxTunValidator
             }
 
             List<string>? srcCidrs = null;
+            var seenSrc = false;
             var directFallback = false;
+            var seenDirect = false;
             for (var i = 3; i < segments.Length; i++)
             {
                 var opt = segments[i];
                 if (string.IsNullOrEmpty(opt))
                 {
-                    continue;
+                    error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule(
+                        $"line {lineNo}: empty trailing '|'; remove extra pipe separator");
+                    return false;
                 }
                 if (opt.StartsWith("src=", StringComparison.OrdinalIgnoreCase))
                 {
-                    srcCidrs = opt[4..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                    if (seenSrc)
+                    {
+                        error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule(
+                            $"line {lineNo}: duplicate 'src=' option (combine multiple source CIDRs with commas, e.g. src=a,b)");
+                        return false;
+                    }
+                    seenSrc = true;
+                    var rawSrcCsv = opt[4..].Trim();
+                    if (!TrySplitStrictCsv(rawSrcCsv, out srcCidrs))
+                    {
+                        error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule(
+                            $"line {lineNo}: 'src=' requires one or more valid CIDRs (omit '|src=...' completely if source is unrestricted)");
+                        return false;
+                    }
                 }
                 else if (opt.Equals("direct", StringComparison.OrdinalIgnoreCase)
                          || opt.Equals("outbound=direct", StringComparison.OrdinalIgnoreCase))
                 {
+                    if (seenDirect)
+                    {
+                        error = LinuxAutoRedirectTexts.MsgInvalidPreMatchBypassRule($"line {lineNo}: duplicate 'direct' option");
+                        return false;
+                    }
+                    seenDirect = true;
                     directFallback = true;
                 }
                 else
@@ -726,7 +1456,7 @@ public static partial class LinuxTunValidator
 
             result.Add(new TunPreMatchBypassItem
             {
-                Enabled = true,
+                Enabled = isEnabled,
                 Network = networks,
                 IpCidr = dstCidrs,
                 Port = ports.Count > 0 ? ports : null,
@@ -736,7 +1466,19 @@ public static partial class LinuxTunValidator
             });
         }
 
-        if (!TryBuildPreMatchBypassRules(result, dnsHijackEnabled, routingItem: null, out _, warnings: null, out error))
+        // Validate all parsed rules (including disabled ones' syntax via temporary enabled copy so typos are caught).
+        var validationCopy = result.Select(r => new TunPreMatchBypassItem
+        {
+            Enabled = true,
+            Network = r.Network,
+            IpCidr = r.IpCidr,
+            Port = r.Port,
+            PortRange = r.PortRange,
+            SourceIpCidr = r.SourceIpCidr,
+            DirectFallback = r.DirectFallback,
+        }).ToList();
+
+        if (!TryBuildPreMatchBypassRules(validationCopy, dnsHijackEnabled, routingItem: null, out _, warnings: null, out error))
         {
             return false;
         }
@@ -755,7 +1497,7 @@ public static partial class LinuxTunValidator
         var sb = new StringBuilder();
         foreach (var item in items)
         {
-            if (item is null || !item.Enabled)
+            if (item is null)
             {
                 continue;
             }
@@ -775,6 +1517,10 @@ public static partial class LinuxTunValidator
             if (sb.Length > 0)
             {
                 sb.AppendLine();
+            }
+            if (!item.Enabled)
+            {
+                sb.Append(DisabledRuleCommentPrefix).Append(' ');
             }
             sb.Append(nets).Append('|').Append(dsts).Append('|').Append(string.Join(",", portTokens));
             if (item.SourceIpCidr is { Count: > 0 })
@@ -828,11 +1574,193 @@ public static partial class LinuxTunValidator
             }
             catch
             {
-                // Let downstream template parsing handle malformed JSON if needed.
+                // Handled by template validation.
             }
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     Strict CIDR parser aligned with sing-box / Go <c>netip.ParsePrefix</c>:
+    ///     requires full 4-octet decimal IPv4 (no leading zeros, no POSIX 2/3-part shorthand) or valid IPv6 without zone ID,
+    ///     and strict decimal prefix length without leading zeros or trailing characters.
+    /// </summary>
+    public static bool TryParseStrictCidr(string? raw, bool allowWildcard, out string canonicalCidr, out AddressFamily family)
+    {
+        canonicalCidr = string.Empty;
+        family = AddressFamily.Unspecified;
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var token = raw.Trim();
+        if (token.Length != raw.Length)
+        {
+            // Callers pass trimmed tokens, but guard against internal control chars.
+        }
+
+        var slashIdx = token.IndexOf('/');
+        if (slashIdx >= 0 && token.IndexOf('/', slashIdx + 1) >= 0)
+        {
+            return false;
+        }
+
+        var ipPart = slashIdx >= 0 ? token[..slashIdx] : token;
+        if (string.IsNullOrEmpty(ipPart) || ipPart.Contains('%'))
+        {
+            return false;
+        }
+
+        IPAddress? ip;
+        if (ipPart.Contains(':'))
+        {
+            if (!IPAddress.TryParse(ipPart, out ip) || ip.AddressFamily != AddressFamily.InterNetworkV6)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            var octets = ipPart.Split('.');
+            if (octets.Length != 4)
+            {
+                return false;
+            }
+            Span<byte> v4Bytes = stackalloc byte[4];
+            for (var i = 0; i < 4; i++)
+            {
+                var oct = octets[i];
+                if (oct.Length is < 1 or > 3 || (oct.Length > 1 && oct[0] == '0'))
+                {
+                    return false;
+                }
+                for (var c = 0; c < oct.Length; c++)
+                {
+                    if (oct[c] is < '0' or > '9')
+                    {
+                        return false;
+                    }
+                }
+                if (!byte.TryParse(oct, NumberStyles.None, CultureInfo.InvariantCulture, out var b))
+                {
+                    return false;
+                }
+                v4Bytes[i] = b;
+            }
+            ip = new IPAddress(v4Bytes);
+        }
+
+        family = ip.AddressFamily;
+        var maxPrefix = family == AddressFamily.InterNetworkV6 ? 128 : 32;
+        int prefixLen;
+
+        if (slashIdx < 0)
+        {
+            prefixLen = maxPrefix;
+        }
+        else
+        {
+            var prefixPart = token[(slashIdx + 1)..];
+            if (prefixPart.Length is < 1 or > 3 || (prefixPart.Length > 1 && prefixPart[0] == '0'))
+            {
+                return false;
+            }
+            for (var c = 0; c < prefixPart.Length; c++)
+            {
+                if (prefixPart[c] is < '0' or > '9')
+                {
+                    return false;
+                }
+            }
+            if (!int.TryParse(prefixPart, NumberStyles.None, CultureInfo.InvariantCulture, out prefixLen))
+            {
+                return false;
+            }
+        }
+
+        var minPrefix = allowWildcard ? 0 : 1;
+        if (prefixLen < minPrefix || prefixLen > maxPrefix)
+        {
+            return false;
+        }
+
+        canonicalCidr = $"{ip}/{prefixLen.ToString(CultureInfo.InvariantCulture)}";
+        return true;
+    }
+
+    public static Version? ParseSingboxVersion(string? output)
+    {
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return null;
+        }
+
+        var match = SingboxVersionRegex().Match(output);
+        if (!match.Success
+            || !int.TryParse(match.Groups["maj"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var major)
+            || !int.TryParse(match.Groups["min"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var minor))
+        {
+            return null;
+        }
+
+        if (match.Groups["pat"].Success
+            && int.TryParse(match.Groups["pat"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var patch))
+        {
+            return new Version(major, minor, patch);
+        }
+
+        return new Version(major, minor);
+    }
+
+    private static bool TrySplitStrictCsv(string raw, out List<string> items)
+    {
+        items = [];
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var parts = raw.Split(',', StringSplitOptions.TrimEntries);
+        foreach (var part in parts)
+        {
+            if (string.IsNullOrEmpty(part))
+            {
+                return false;
+            }
+            items.Add(part);
+        }
+
+        return items.Count > 0;
+    }
+
+    private static SemanticVersion ResolveEffectiveSingboxVersion(SemanticVersion contextVersion, Version? versionOverride)
+    {
+        if (versionOverride is not null)
+        {
+            return new SemanticVersion(
+                versionOverride.Major,
+                versionOverride.Minor,
+                versionOverride.Build >= 0 ? versionOverride.Build : 0);
+        }
+
+        return contextVersion ?? SemanticVersion.Zero;
+    }
+
+    private static void ValidateSingboxMacCapability(SemanticVersion effectiveVersion, NodeValidatorResult validatorResult)
+    {
+        if (effectiveVersion.Equals(SemanticVersion.Zero))
+        {
+            validatorResult.Warnings.Add(LinuxAutoRedirectTexts.MsgSingboxVersionUnknownForMac);
+            return;
+        }
+
+        if (effectiveVersion < _minMacAndDnsModeVersion)
+        {
+            validatorResult.Errors.Add(LinuxAutoRedirectTexts.MsgSingboxVersionTooOldForMac(effectiveVersion.ToStandardVersionString()));
+        }
     }
 
     private static bool JsonContainsProperty(JsonNode? node, string propertyName)
@@ -891,37 +1819,6 @@ public static partial class LinuxTunValidator
         return false;
     }
 
-    private static bool TryParseNonWildcardCidr(string token, bool allowWildcard, out string normalized)
-    {
-        normalized = string.Empty;
-        try
-        {
-            if (token.Contains('/'))
-            {
-                var net = IPNetwork2.Parse(token);
-                if (!allowWildcard && net.Cidr == 0)
-                {
-                    return false;
-                }
-                normalized = token;
-                return true;
-            }
-
-            if (IPAddress.TryParse(token, out var ip))
-            {
-                var bits = ip.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32;
-                normalized = $"{ip}/{bits}";
-                return true;
-            }
-        }
-        catch
-        {
-            // Invalid CIDR
-        }
-
-        return false;
-    }
-
     private static bool TryNormalizePortRange(string token, out int startPort, out int endPort, out string normalized)
     {
         startPort = 0;
@@ -941,82 +1838,5 @@ public static partial class LinuxTunValidator
 
         normalized = $"{startPort}:{endPort}";
         return true;
-    }
-
-    private static void ValidateSingboxMacCapability(Version? versionOverride, NodeValidatorResult validatorResult)
-    {
-        if (versionOverride is not null)
-        {
-            if (versionOverride < _minMacFilterVersion)
-            {
-                validatorResult.Errors.Add(LinuxAutoRedirectTexts.MsgSingboxVersionTooOldForMac(versionOverride.ToString()));
-            }
-            return;
-        }
-
-        var coreInfo = CoreInfoManager.Instance.GetCoreInfo(ECoreType.sing_box);
-        var exePath = CoreInfoManager.Instance.GetCoreExecFile(coreInfo, out _);
-        if (exePath.IsNullOrEmpty() || !File.Exists(exePath))
-        {
-            return;
-        }
-
-        var detected = TryGetInstalledSingboxVersion(exePath, coreInfo?.VersionArg ?? "version");
-        if (detected is null)
-        {
-            validatorResult.Warnings.Add(LinuxAutoRedirectTexts.MsgSingboxVersionUnknownForMac);
-            return;
-        }
-
-        if (detected < _minMacFilterVersion)
-        {
-            validatorResult.Errors.Add(LinuxAutoRedirectTexts.MsgSingboxVersionTooOldForMac(detected.ToString()));
-        }
-    }
-
-    public static Version? ParseSingboxVersion(string? output)
-    {
-        if (string.IsNullOrWhiteSpace(output))
-        {
-            return null;
-        }
-
-        var match = SingboxVersionRegex().Match(output);
-        if (!match.Success
-            || !int.TryParse(match.Groups["maj"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var major)
-            || !int.TryParse(match.Groups["min"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var minor))
-        {
-            return null;
-        }
-
-        if (match.Groups["pat"].Success
-            && int.TryParse(match.Groups["pat"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var patch))
-        {
-            return new Version(major, minor, patch);
-        }
-
-        return new Version(major, minor);
-    }
-
-    private static Version? TryGetInstalledSingboxVersion(string exePath, string versionArg)
-    {
-        try
-        {
-            var lastWriteUtc = File.GetLastWriteTimeUtc(exePath);
-            if (_versionCache.TryGetValue(exePath, out var cached) && cached.LastWriteUtc == lastWriteUtc)
-            {
-                return cached.ParsedVersion;
-            }
-
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            var output = Utils.GetCliWrapOutput(exePath, versionArg, cts.Token).GetAwaiter().GetResult();
-            var parsed = ParseSingboxVersion(output);
-            _versionCache[exePath] = (lastWriteUtc, parsed);
-            return parsed;
-        }
-        catch
-        {
-            return null;
-        }
     }
 }

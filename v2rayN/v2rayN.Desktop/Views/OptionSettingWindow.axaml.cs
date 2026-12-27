@@ -135,7 +135,6 @@ public partial class OptionSettingWindow : WindowBase<OptionSettingViewModel>
             this.Bind(ViewModel, vm => vm.TunRouteExcludeAddress, v => v.txtRouteExcludeAddress.Text).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunIPv4Address, v => v.cmbIpv4Address.SelectedValue).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunIPv6Address, v => v.cmbIpv6Address.SelectedValue).DisposeWith(disposables);
-            this.Bind(ViewModel, vm => vm.TunEnableBridge, v => v.togEnableBridge.IsChecked).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunAutoRedirect, v => v.togTunAutoRedirect.IsChecked).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunIncludeInterface, v => v.txtTunIncludeInterface.Text).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunIncludeMacAddress, v => v.txtTunIncludeMacAddress.Text).DisposeWith(disposables);

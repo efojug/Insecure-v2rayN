@@ -1,3 +1,6 @@
+using CliWrap;
+using CliWrap.Buffered;
+
 namespace ServiceLib.Manager;
 
 /// <summary>
@@ -15,6 +18,7 @@ public class CoreManager
     private ProcessService? _processService;
     private ProcessService? _processPreService;
     private LinuxTunInstanceRecord? _activeLinuxTunInstance;
+    private CoreConfigContext? _activeMainContext;
     private bool _linuxSudo = false;
     private Func<bool, string, Task>? _updateFunc;
     private const string _tag = "CoreHandler";
@@ -63,61 +67,139 @@ public class CoreManager
 
     /// <param name="mainContext">Resolved main context (with pre-socks ports already merged if applicable).</param>
     /// <param name="preContext">Optional pre-socks context passed to <see cref="CoreStartPreService"/>.</param>
-    public async Task LoadCore(CoreConfigContext? mainContext, CoreConfigContext? preContext)
+    public async Task<bool> LoadCore(CoreConfigContext? mainContext, CoreConfigContext? preContext)
     {
         if (mainContext == null)
         {
             await UpdateFunc(false, ResUI.CheckServerSettings);
-            return;
+            return false;
         }
 
         var node = mainContext.Node;
-        var fileName = Utils.GetBinConfigPath(Global.CoreConfigFileName);
-        var result = await CoreConfigHandler.GenerateClientConfig(mainContext, fileName);
-        if (result.Success != true)
-        {
-            await UpdateFunc(true, result.Msg);
-            return;
-        }
+        var binConfigDir = Utils.GetBinConfigPath();
+        Directory.CreateDirectory(binConfigDir);
 
-        await UpdateFunc(false, $"{node.GetSummary()}");
-        await UpdateFunc(false, $"{Utils.GetRuntimeInfo()}");
-        await UpdateFunc(false, string.Format(ResUI.StartService, DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss")));
-        await CoreStop();
-        await Task.Delay(100);
+        var targetMainPath = Utils.GetBinConfigPath(Global.CoreConfigFileName);
+        var targetPrePath = Utils.GetBinConfigPath(Global.CorePreConfigFileName);
+        var stagingMainPath = Utils.GetBinConfigPath($".{Global.CoreConfigFileName}.{Utils.GetGuid(false)}.candidate");
+        var stagingPrePath = preContext is not null
+            ? Utils.GetBinConfigPath($".{Global.CorePreConfigFileName}.{Utils.GetGuid(false)}.candidate")
+            : null;
 
-        if (Utils.IsWindows() && (mainContext?.IsTunEnabled == true || preContext?.IsTunEnabled == true))
+        try
         {
+            // 1. Generate and preflight-check candidate config(s) BEFORE stopping the currently running core!
+            var result = await CoreConfigHandler.GenerateClientConfig(mainContext, stagingMainPath);
+            if (result.Success != true || !File.Exists(stagingMainPath))
+            {
+                await UpdateFunc(true, result.Msg ?? ResUI.FailedGenDefaultConfiguration);
+                return false;
+            }
+
+            TryRestrictUnixCandidatePermissions(stagingMainPath);
+
+            if (mainContext.LinuxTunOptions is { } linuxOpts)
+            {
+                var candidateJson = await File.ReadAllTextAsync(stagingMainPath);
+                if (!LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(candidateJson, linuxOpts, out var verifyErr))
+                {
+                    await UpdateFunc(true, LinuxAutoRedirectTexts.MsgSingboxConfigCheckFailed(verifyErr!));
+                    return false;
+                }
+            }
+
+            var (mainCheckOk, mainCheckErr) = await PreflightCheckCandidateConfigAsync(mainContext.RunCoreType, stagingMainPath);
+            if (!mainCheckOk)
+            {
+                await UpdateFunc(true, mainCheckErr ?? ResUI.FailedGenDefaultConfiguration);
+                return false;
+            }
+
+            if (preContext is not null && stagingPrePath is not null)
+            {
+                var preResult = await CoreConfigHandler.GenerateClientConfig(preContext, stagingPrePath);
+                if (preResult.Success != true || !File.Exists(stagingPrePath))
+                {
+                    await UpdateFunc(true, preResult.Msg ?? ResUI.FailedGenDefaultConfiguration);
+                    return false;
+                }
+
+                TryRestrictUnixCandidatePermissions(stagingPrePath);
+
+                var preCoreType = preContext.Node?.CoreType ?? ECoreType.sing_box;
+                var (preCheckOk, preCheckErr) = await PreflightCheckCandidateConfigAsync(preCoreType, stagingPrePath);
+                if (!preCheckOk)
+                {
+                    await UpdateFunc(true, preCheckErr ?? ResUI.FailedGenDefaultConfiguration);
+                    return false;
+                }
+            }
+
+            // 2. Capture last known working main config/context before tearing down active instance.
+            var hadActiveInstance = _processService is { HasExited: false } || _linuxSudo;
+            var previousMainContext = hadActiveInstance ? _activeMainContext : null;
+            var previousMainConfigBytes = hadActiveInstance && File.Exists(targetMainPath)
+                ? await File.ReadAllBytesAsync(targetMainPath)
+                : null;
+
+            await UpdateFunc(false, $"{node.GetSummary()}");
+            await UpdateFunc(false, $"{Utils.GetRuntimeInfo()}");
+            await UpdateFunc(false, string.Format(ResUI.StartService, DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss")));
+            await CoreStop();
             await Task.Delay(100);
-            await WindowsUtils.RemoveTunDevice();
+
+            File.Move(stagingMainPath, targetMainPath, overwrite: true);
+            if (stagingPrePath is not null)
+            {
+                File.Move(stagingPrePath, targetPrePath, overwrite: true);
+            }
+
+            if (Utils.IsWindows() && (mainContext?.IsTunEnabled == true || preContext?.IsTunEnabled == true))
+            {
+                await Task.Delay(100);
+                await WindowsUtils.RemoveTunDevice();
+            }
+
+            if (!await CoreStart(mainContext))
+            {
+                await TryRollbackPreviousMainCoreAsync(previousMainContext, previousMainConfigBytes, targetMainPath);
+                return false;
+            }
+
+            _activeMainContext = mainContext;
+
+            await WaitForProxyPort(preContext);
+            if (!await CoreStartPreService(preContext, configAlreadyStaged: true))
+            {
+                // Keep the ordinary proxy core available when only the optional TUN
+                // protection core failed. The error is reported above and the caller
+                // must not treat this as a successful TUN startup.
+                return false;
+            }
+
+            AppManager.Instance.RunningCoreType = preContext?.RunCoreType ?? mainContext.RunCoreType;
+
+            var candidateTunInstance = LinuxBridgeNotifier.CreateRecordIfApplicable(mainContext, preContext);
+            Interlocked.Exchange(ref _activeLinuxTunInstance, candidateTunInstance);
+            if (candidateTunInstance is not null)
+            {
+                await LinuxBridgeNotifier.NotifyCandidateStartedAsync(candidateTunInstance);
+            }
+
+            if (_processService != null)
+            {
+                await UpdateFunc(true, $"{node.GetSummary()}");
+            }
+
+            return true;
         }
-
-        if (!await CoreStart(mainContext))
+        finally
         {
-            return;
-        }
-
-        await WaitForProxyPort(preContext);
-        if (!await CoreStartPreService(preContext))
-        {
-            // Keep the ordinary proxy core available when only the optional TUN
-            // protection core failed. The error is reported above and the caller
-            // must not treat this as a successful TUN startup.
-            return;
-        }
-
-        AppManager.Instance.RunningCoreType = preContext?.RunCoreType ?? mainContext.RunCoreType;
-
-        var candidateTunInstance = LinuxBridgeNotifier.CreateRecordIfApplicable(mainContext, preContext);
-        Interlocked.Exchange(ref _activeLinuxTunInstance, candidateTunInstance);
-        if (candidateTunInstance is not null)
-        {
-            await LinuxBridgeNotifier.NotifyCandidateStartedAsync(candidateTunInstance);
-        }
-
-        if (_processService != null)
-        {
-            await UpdateFunc(true, $"{node.GetSummary()}");
+            TryDeleteFileQuietly(stagingMainPath);
+            if (stagingPrePath is not null)
+            {
+                TryDeleteFileQuietly(stagingPrePath);
+            }
         }
     }
 
@@ -166,6 +248,7 @@ public class CoreManager
     {
         try
         {
+            _activeMainContext = null;
             var previousTunInstance = Interlocked.Exchange(ref _activeLinuxTunInstance, null);
             if (previousTunInstance is not null)
             {
@@ -216,7 +299,138 @@ public class CoreManager
         return true;
     }
 
-    private async Task<bool> CoreStartPreService(CoreConfigContext? preContext)
+    public static async Task<(bool Success, string? ErrorMessage)> PreflightCheckCandidateConfigAsync(
+        ECoreType coreType,
+        string candidateConfigPath,
+        string? singboxExeOverride = null,
+        string? workingDirectoryOverride = null,
+        TimeSpan? timeout = null)
+    {
+        if (coreType != ECoreType.sing_box)
+        {
+            return (true, null);
+        }
+
+        if (string.IsNullOrWhiteSpace(candidateConfigPath) || !File.Exists(candidateConfigPath))
+        {
+            return (false, ResUI.FailedReadConfiguration);
+        }
+
+        string? exePath = singboxExeOverride;
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            var coreInfo = CoreInfoManager.Instance.GetCoreInfo(ECoreType.sing_box);
+            exePath = CoreInfoManager.Instance.GetCoreExecFile(coreInfo, out var missingMsg);
+            if (exePath.IsNullOrEmpty() || !File.Exists(exePath))
+            {
+                return (false, missingMsg);
+            }
+        }
+        else if (!File.Exists(exePath))
+        {
+            return (false, $"sing-box executable not found: {exePath}");
+        }
+
+        var workDir = workingDirectoryOverride ?? Utils.GetBinConfigPath();
+        Directory.CreateDirectory(workDir);
+
+        using var cts = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(8));
+        try
+        {
+            var checkResult = await Cli.Wrap(exePath)
+                .WithArguments(["check", "-c", candidateConfigPath])
+                .WithWorkingDirectory(workDir)
+                .WithValidation(CommandResultValidation.None)
+                .ExecuteBufferedAsync(cts.Token)
+                .ConfigureAwait(false);
+
+            if (checkResult.ExitCode == 0)
+            {
+                return (true, null);
+            }
+
+            var rawErr = string.IsNullOrWhiteSpace(checkResult.StandardError)
+                ? checkResult.StandardOutput
+                : checkResult.StandardError;
+            var detail = string.IsNullOrWhiteSpace(rawErr)
+                ? $"exit code {checkResult.ExitCode}"
+                : rawErr.Trim();
+            return (false, LinuxAutoRedirectTexts.MsgSingboxConfigCheckFailed(detail));
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, LinuxAutoRedirectTexts.MsgSingboxConfigCheckFailed("sing-box check timed out"));
+        }
+        catch (Exception ex)
+        {
+            return (false, LinuxAutoRedirectTexts.MsgSingboxConfigCheckFailed(ex.Message));
+        }
+    }
+
+    private async Task TryRollbackPreviousMainCoreAsync(
+        CoreConfigContext? previousContext,
+        byte[]? previousConfigBytes,
+        string targetConfigPath)
+    {
+        if (previousContext is null || previousConfigBytes is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await File.WriteAllBytesAsync(targetConfigPath, previousConfigBytes);
+            if (await CoreStart(previousContext))
+            {
+                _activeMainContext = previousContext;
+                AppManager.Instance.RunningCoreType = previousContext.RunCoreType;
+                var restoredTunRecord = LinuxBridgeNotifier.CreateRecordIfApplicable(previousContext, preContext: null);
+                Interlocked.Exchange(ref _activeLinuxTunInstance, restoredTunRecord);
+                if (restoredTunRecord is not null)
+                {
+                    await LinuxBridgeNotifier.NotifyCandidateStartedAsync(restoredTunRecord);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+        }
+    }
+
+    private static void TryRestrictUnixCandidatePermissions(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        catch
+        {
+            // Ignore on filesystems that do not support chmod
+        }
+    }
+
+    private static void TryDeleteFileQuietly(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Ignore temp cleanup failure
+        }
+    }
+
+    private async Task<bool> CoreStartPreService(CoreConfigContext? preContext, bool configAlreadyStaged = false)
     {
         if (preContext is null)
         {
@@ -230,14 +444,17 @@ public class CoreManager
         }
 
         var preCoreType = preContext.Node?.CoreType ?? ECoreType.sing_box;
-        var fileName = Utils.GetBinConfigPath(Global.CorePreConfigFileName);
-        var result = await CoreConfigHandler.GenerateClientConfig(preContext, fileName);
-        if (!result.Success)
+        if (!configAlreadyStaged)
         {
-            // Previously this result was ignored, so a missing/invalid
-            // configPre.json made Linux TUN fail without any actionable error.
-            await UpdateFunc(true, result.Msg ?? ResUI.FailedGenDefaultConfiguration);
-            return false;
+            var fileName = Utils.GetBinConfigPath(Global.CorePreConfigFileName);
+            var result = await CoreConfigHandler.GenerateClientConfig(preContext, fileName);
+            if (!result.Success)
+            {
+                // Previously this result was ignored, so a missing/invalid
+                // configPre.json made Linux TUN fail without any actionable error.
+                await UpdateFunc(true, result.Msg ?? ResUI.FailedGenDefaultConfiguration);
+                return false;
+            }
         }
 
         var coreInfo = CoreInfoManager.Instance.GetCoreInfo(preCoreType);

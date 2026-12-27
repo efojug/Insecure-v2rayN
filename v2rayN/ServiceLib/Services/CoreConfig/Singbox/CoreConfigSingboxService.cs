@@ -57,15 +57,25 @@ public partial class CoreConfigSingboxService(CoreConfigContext context)
 
             ConvertGeo2Ruleset();
 
+            var finalData = ApplyFinalConfigModifiers();
+            if (finalData.IsNullOrEmpty())
+            {
+                ret.Success = false;
+                ret.Data = null;
+                ret.Msg = ResUI.FailedGenDefaultConfiguration;
+                return ret;
+            }
+
+            ret.Data = finalData;
             ret.Msg = string.Format(ResUI.SuccessfulConfiguration, "");
             ret.Success = true;
-
-            ret.Data = ApplyFinalConfigModifiers();
             return ret;
         }
         catch (Exception ex)
         {
             Logging.SaveLog(_tag, ex);
+            ret.Success = false;
+            ret.Data = null;
             ret.Msg = ResUI.FailedGenDefaultConfiguration;
             return ret;
         }
@@ -170,14 +180,16 @@ public partial class CoreConfigSingboxService(CoreConfigContext context)
 
             ApplyOutboundBindInterface();
             ApplyOutboundSendThrough();
-            ret.Success = true;
             var coreConfigObject = ApplyCompatPatch();
             ret.Data = ApplyCustomOutboundReplace(coreConfigObject);
+            ret.Success = true;
             return ret;
         }
         catch (Exception ex)
         {
             Logging.SaveLog(_tag, ex);
+            ret.Success = false;
+            ret.Data = null;
             ret.Msg = ResUI.FailedGenDefaultConfiguration;
             return ret;
         }
@@ -232,15 +244,17 @@ public partial class CoreConfigSingboxService(CoreConfigContext context)
             ApplyOutboundBindInterface();
             ApplyOutboundSendThrough();
 
-            ret.Msg = string.Format(ResUI.SuccessfulConfiguration, "");
-            ret.Success = true;
             var coreConfigObject = ApplyCompatPatch();
             ret.Data = ApplyCustomOutboundReplace(coreConfigObject);
+            ret.Msg = string.Format(ResUI.SuccessfulConfiguration, "");
+            ret.Success = true;
             return ret;
         }
         catch (Exception ex)
         {
             Logging.SaveLog(_tag, ex);
+            ret.Success = false;
+            ret.Data = null;
             ret.Msg = ResUI.FailedGenDefaultConfiguration;
             return ret;
         }

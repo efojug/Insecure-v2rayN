@@ -254,14 +254,14 @@ public class CoreConfigContextBuilder
         var preResult = await BuildPreSocksIfNeeded(mainResult.Context);
         if (preResult is null)
         {
-            var validatedContext = LinuxTunValidator.ValidateAndBuildSnapshot(
+            var validatedContext = await LinuxTunValidator.ValidateAndBuildSnapshotAsync(
                 mainResult.Context,
                 mainResult.ValidatorResult,
                 hasIndependentPreCore: false);
             return new CoreConfigContextBuilderAllResult(mainResult with { Context = validatedContext }, null);
         }
 
-        _ = LinuxTunValidator.ValidateAndBuildSnapshot(
+        _ = await LinuxTunValidator.ValidateAndBuildSnapshotAsync(
             mainResult.Context,
             mainResult.ValidatorResult,
             hasIndependentPreCore: true);

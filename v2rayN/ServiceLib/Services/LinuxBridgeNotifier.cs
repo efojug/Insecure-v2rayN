@@ -1,6 +1,7 @@
 namespace ServiceLib.Services;
 
 public sealed record LinuxTunInstanceRecord(
+    string SessionId,
     string InstanceId,
     long Sequence,
     string TunInterfaceName,
@@ -18,6 +19,9 @@ public sealed class LinuxBridgeNotifyPayload
 
     [JsonPropertyName("app_version")]
     public required string AppVersion { get; init; }
+
+    [JsonPropertyName("session_id")]
+    public required string SessionId { get; init; }
 
     [JsonPropertyName("instance_id")]
     public required string InstanceId { get; init; }
@@ -49,6 +53,12 @@ public static class LinuxBridgeNotifier
     public const string EventCandidateRevoking = "candidate_revoking";
     public const string DefaultTunInterfaceName = "singbox_tun";
 
+    /// <summary>
+    ///     Process-lifetime session identifier so an external bridge service can distinguish
+    ///     in-process monotonic <c>sequence</c> values across v2rayN restarts.
+    /// </summary>
+    public static string SessionId { get; } = Guid.NewGuid().ToString("N")[..16];
+
     private static readonly TimeSpan _defaultTimeout = TimeSpan.FromMilliseconds(150);
     private static long _sequenceCounter;
 
@@ -69,13 +79,13 @@ public static class LinuxBridgeNotifier
 
         var seq = Interlocked.Increment(ref _sequenceCounter);
         var instanceId = Guid.NewGuid().ToString("N")[..16];
-        var dualStack = mainContext.AppConfig.TunModeItem.EnableIPv6Address;
 
         return new LinuxTunInstanceRecord(
+            SessionId: SessionId,
             InstanceId: instanceId,
             Sequence: seq,
-            TunInterfaceName: DefaultTunInterfaceName,
-            DualStack: dualStack,
+            TunInterfaceName: string.IsNullOrWhiteSpace(opts.TunInterfaceName) ? DefaultTunInterfaceName : opts.TunInterfaceName,
+            DualStack: opts.DualStack,
             IncludeInterface: opts.IncludeInterface?.ToArray(),
             SocketPath: socketPath);
     }
@@ -128,6 +138,7 @@ public static class LinuxBridgeNotifier
             SchemaVersion = 1,
             Event = eventName,
             AppVersion = Utils.GetVersion(false),
+            SessionId = string.IsNullOrWhiteSpace(record.SessionId) ? SessionId : record.SessionId,
             InstanceId = record.InstanceId,
             Sequence = record.Sequence,
             TunInterface = record.TunInterfaceName,

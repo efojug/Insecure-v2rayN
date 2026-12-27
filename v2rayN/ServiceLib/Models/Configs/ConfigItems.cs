@@ -149,7 +149,6 @@ public class TunModeItem
     public List<string>? RouteExcludeAddress { get; set; }
     public string IPv4Address { get; set; }
     public string IPv6Address { get; set; }
-    public bool EnableBridge { get; set; }
     public bool AutoRedirect { get; set; } = false;
     public List<string>? IncludeInterface { get; set; }
     public List<string>? IncludeMacAddress { get; set; }

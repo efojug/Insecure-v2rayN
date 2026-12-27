@@ -451,5 +451,121 @@ public class CoreConfigSingboxTunTests : CoreConfigSingboxServiceTestsBase
         var customMarkValidator = NodeValidatorResult.Empty();
         _ = LinuxTunValidator.ValidateAndBuildSnapshot(customOutboundCtx, customMarkValidator, hasIndependentPreCore: false);
         await customMarkValidator.Success.Should().BeFalse();
+
+        // 4. Malformed Full TUN template ("{" or "[]") must fail with Success=false and Data=null (never Success=true!)
+        foreach (var brokenTpl in new[] { "{", "[]" })
+        {
+            var brokenTplCtx = tplContext with
+            {
+                FullConfigTemplate = new FullConfigTemplateItem
+                {
+                    Enabled = true,
+                    TunConfig = brokenTpl,
+                },
+            };
+            var genResult = new CoreConfigSingboxService(brokenTplCtx).GenerateClientConfigContent();
+            await genResult.Success.Should().BeFalse().Because($"broken template '{brokenTpl}' must not return Success=true");
+            await (genResult.Data is null).Should().BeTrue();
+        }
+    }
+
+    [Test]
+    public async Task ValidateAndBuildSnapshot_SingleThreadedUiSyncContextAndSnapshotImmutability_ShouldNotDeadlockOrDrift()
+    {
+        var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        config.TunModeItem.EnableTun = true;
+        config.TunModeItem.AutoRoute = true;
+        config.TunModeItem.AutoRedirect = true;
+        config.TunModeItem.EnableIPv6Address = true;
+        config.TunModeItem.IncludeInterface = ["lo", "br0"];
+        config.TunModeItem.IncludeMacAddress = ["02:00:00:00:00:01"];
+
+        var node = CoreConfigTestFactory.CreateVmessNode(ECoreType.sing_box);
+        var baseContext = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+        {
+            IsLinux = true,
+            IsWindows = false,
+            IsTunEnabled = true,
+            CoreVersion = new SemanticVersion(1, 14, 11),
+        };
+
+        // 1. Run synchronously inside a strict single-threaded SynchronizationContext WITHOUT singboxVersionOverride
+        CoreConfigContext? validatedCtx = null;
+        var validator = NodeValidatorResult.Empty();
+        var threadTask = Task.Run(() =>
+        {
+            var prevCtx = SynchronizationContext.Current;
+            var singleThreadCtx = new BlockingTrapSynchronizationContext();
+            SynchronizationContext.SetSynchronizationContext(singleThreadCtx);
+            try
+            {
+                validatedCtx = LinuxTunValidator.ValidateAndBuildSnapshot(
+                    baseContext,
+                    validator,
+                    hasIndependentPreCore: false);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prevCtx);
+            }
+        });
+
+        var completedInTime = await Task.WhenAny(threadTask, Task.Delay(TimeSpan.FromSeconds(2))) == threadTask;
+        await completedInTime.Should().BeTrue().Because("ValidateAndBuildSnapshot must never deadlock a single-threaded UI SynchronizationContext");
+        await threadTask;
+        await validator.Success.Should().BeTrue();
+        await validatedCtx.Should().NotBeNull();
+
+        // 2. Mutate original Config AFTER validation; generated config and bridge notification record must remain unchanged
+        config.TunModeItem.AutoRoute = false;
+        config.TunModeItem.EnableIPv6Address = false;
+        config.TunModeItem.IncludeInterface.Clear();
+
+        var gen = new CoreConfigSingboxService(validatedCtx!).GenerateClientConfigContent();
+        await gen.Success.Should().BeTrue();
+        await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(gen.Data!.ToString(), validatedCtx!.LinuxTunOptions!, out var verifyErr)
+            .Should().BeTrue().Because(verifyErr ?? string.Empty);
+
+        var notifyRecord = LinuxBridgeNotifier.CreateRecordIfApplicable(validatedCtx!, preContext: null)!;
+        await notifyRecord.DualStack.Should().BeTrue();
+        await notifyRecord.IncludeInterface!.SequenceEqual(["lo", "br0"]).Should().BeTrue();
+
+        // 3. sing-box 1.12.9 without MAC must still reject action=bypass (< 1.13)
+        var oldBypassCfg = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        oldBypassCfg.TunModeItem.EnableTun = true;
+        oldBypassCfg.TunModeItem.AutoRoute = true;
+        oldBypassCfg.TunModeItem.AutoRedirect = true;
+        oldBypassCfg.TunModeItem.PreMatchBypassRules =
+        [
+            new TunPreMatchBypassItem
+            {
+                Enabled = true,
+                Network = ["udp"],
+                IpCidr = ["198.51.100.0/24"],
+                Port = [27000],
+            }
+        ];
+        var oldBypassValidator = NodeValidatorResult.Empty();
+        _ = LinuxTunValidator.ValidateAndBuildSnapshot(
+            baseContext with { AppConfig = oldBypassCfg, CoreVersion = new SemanticVersion(1, 12, 9) },
+            oldBypassValidator,
+            hasIndependentPreCore: false);
+        await oldBypassValidator.Success.Should().BeFalse();
+    }
+
+    private sealed class BlockingTrapSynchronizationContext : SynchronizationContext
+    {
+        private readonly int _ownerThreadId = Environment.CurrentManagedThreadId;
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            // Simulate a blocked single-threaded UI loop: if the owner thread is blocked waiting on .GetResult(),
+            // posted continuations cannot run on the UI thread until the blocking call returns.
+            if (Environment.CurrentManagedThreadId == _ownerThreadId)
+            {
+                d(state);
+            }
+            // Intentionally do not execute cross-thread Post callbacks while the UI thread is synchronously blocked.
+        }
     }
 }

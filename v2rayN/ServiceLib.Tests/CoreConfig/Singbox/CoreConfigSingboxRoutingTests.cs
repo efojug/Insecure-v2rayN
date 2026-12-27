@@ -1,42 +1,41 @@
+using System.IO.Compression;
+
 namespace ServiceLib.Tests.CoreConfig.Singbox;
 
 public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
 {
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task GenerateClientConfigContent_TunBridge_ShouldWrapDirectRulesWithOrWithoutSniffing(bool sniffingEnabled)
+    public async Task GenerateClientConfigContent_SniffPreMatch_ShouldNotHoistSubsequentIpDirectRuleAheadOfDomainProxy()
     {
         var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
         config.TunModeItem.EnableTun = true;
-        config.TunModeItem.EnableBridge = true;
-        config.Inbound.First().SniffingEnabled = sniffingEnabled;
+        config.Inbound.First().SniffingEnabled = true;
         CoreConfigTestFactory.BindAppManagerConfig(config);
 
-        var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-bridge", "bridge-node");
+        var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-sniff", "sniff-node");
         var context = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
         {
             IsTunEnabled = true,
             RoutingItem = new RoutingItem
             {
-                Id = "r-bridge",
-                Remarks = "bridge-direct",
+                Id = "r-sniff-order",
+                Remarks = "sniff-order",
                 RuleSet = JsonUtils.Serialize(new List<RulesItem>
                 {
                     new()
                     {
                         Enabled = true,
                         RuleType = ERuleType.Routing,
-                        OutboundTag = Global.BlockTag,
-                        Ip = ["2.2.2.2"],
+                        OutboundTag = Global.ProxyTag,
+                        Domain = ["domain:example.org"],
                     },
                     new()
                     {
                         Enabled = true,
                         RuleType = ERuleType.Routing,
                         OutboundTag = Global.DirectTag,
-                        Ip = ["1.1.1.1"],
-                    }
+                        Ip = ["198.51.100.0/24"],
+                    },
                 }),
                 DomainStrategy = Global.AsIs,
                 DomainStrategy4Singbox = string.Empty,
@@ -47,22 +46,20 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
 
         await result.Success.Should().BeTrue().Because($"ret msg: {result.Msg}");
         var cfg = JsonUtils.Deserialize<SingboxConfig>(result.Data!.ToString())!;
-        var bridgeRules = cfg.route.rules.Where(r =>
-            r.outbound == Global.SingboxBridgeTag
-            && r.inbound?.Contains("tun") == true
-            && r.ip_cidr?.Contains("1.1.1.1") == true).ToList();
 
-        await bridgeRules.Count().Should().BeEqualTo(1);
-        if (sniffingEnabled)
-        {
-            var bridgeRuleIndex = cfg.route.rules.IndexOf(bridgeRules[0]);
-            var sniffRuleIndex = cfg.route.rules.FindIndex(r => r.action == "sniff");
-            await (bridgeRuleIndex < sniffRuleIndex).Should().BeTrue();
-        }
-        var rejectRuleIndex = cfg.route.rules.FindIndex(r =>
-            r.action == "reject" && r.ip_cidr?.Contains("2.2.2.2") == true);
-        await (rejectRuleIndex >= 0 && rejectRuleIndex < cfg.route.rules.IndexOf(bridgeRules[0]))
-            .Should().BeTrue();
+        // L3 bridge outbound must never be generated
+        await cfg.outbounds.Any(o => o.type == "bridge" || o.tag == Global.SingboxBridgeTag).Should().BeFalse();
+
+        var sniffIdx = cfg.route.rules.FindIndex(r => r.action == "sniff");
+        var ipDirectIdx = cfg.route.rules.FindIndex(r =>
+            r.outbound == Global.DirectTag && r.ip_cidr?.Contains("198.51.100.0/24") == true);
+        var postSniffDomainIdx = cfg.route.rules.FindLastIndex(r =>
+            r.outbound == Global.ProxyTag && r.domain_suffix?.Contains("example.org") == true);
+
+        await (sniffIdx > 0).Should().BeTrue();
+        // IP direct rule MUST NOT be hoisted before sniff, and must appear after post-sniff domain proxy rule!
+        await (ipDirectIdx > sniffIdx).Should().BeTrue();
+        await (ipDirectIdx > postSniffDomainIdx).Should().BeTrue();
     }
 
     [Test]
@@ -537,11 +534,21 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
         {
             var localSrsFile = Path.Combine(tempDir, "lan-only-ipset.srs");
             var sharedGeoIpSrsFile = Path.Combine(tempDir, "geoip-shared-lan.srs");
-            await File.WriteAllBytesAsync(localSrsFile, [0x01, 0x02]);
-            await File.WriteAllBytesAsync(sharedGeoIpSrsFile, [0x01, 0x02]);
+            await WriteValidTestSrsStubAsync(localSrsFile);
+            await WriteValidTestSrsStubAsync(sharedGeoIpSrsFile);
+
+            var localSourceRuleset = Path.Combine(tempDir, "local-pure-ip.json");
+            await File.WriteAllTextAsync(localSourceRuleset, """
+                {
+                  "version": 2,
+                  "rules": [
+                    { "type": "default", "ip_cidr": "203.0.113.0/24" }
+                  ]
+                }
+                """);
 
             var customRulesetFile = Path.Combine(tempDir, "custom-rulesets.json");
-            await File.WriteAllTextAsync(customRulesetFile, """
+            await File.WriteAllTextAsync(customRulesetFile, $$"""
                 [
                   {
                     "tag": "tun-inline-ipset",
@@ -549,6 +556,12 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
                     "rules": [
                       { "ip_cidr": ["198.51.100.0/24", "2001:db8:10::/48"] }
                     ]
+                  },
+                  {
+                    "tag": "tun-local-src-ipset",
+                    "type": "local",
+                    "format": "source",
+                    "path": "{{localSourceRuleset.Replace("\\", "\\\\")}}"
                   }
                 ]
                 """);
@@ -557,7 +570,7 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             config.TunModeItem.EnableTun = true;
             config.TunModeItem.AutoRoute = true;
             config.TunModeItem.AutoRedirect = true;
-            config.TunModeItem.RouteExcludeAddressSet = ["lan-only-ipset", "geoip-shared-lan", "tun-inline-ipset"];
+            config.TunModeItem.RouteExcludeAddressSet = ["lan-only-ipset", "geoip-shared-lan", "tun-inline-ipset", "tun-local-src-ipset"];
             CoreConfigTestFactory.BindAppManagerConfig(config);
 
             var routingItem = new RoutingItem
@@ -602,11 +615,18 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             var cfg = JsonUtils.Deserialize<SingboxConfig>(result.Data!.ToString())!;
 
             var tun = cfg.inbounds.Single(i => i.type == "tun");
-            await tun.route_exclude_address_set!.SequenceEqual(["lan-only-ipset", "geoip-shared-lan", "tun-inline-ipset"]).Should().BeTrue();
+            await tun.route_exclude_address_set!.SequenceEqual(["lan-only-ipset", "geoip-shared-lan", "tun-inline-ipset", "tun-local-src-ipset"]).Should().BeTrue();
             await cfg.route.rule_set!.Count(rs => rs.tag == "lan-only-ipset").Should().BeEqualTo(1);
             await cfg.route.rule_set!.Count(rs => rs.tag == "tun-inline-ipset").Should().BeEqualTo(1);
             await cfg.route.rule_set!.Count(rs => rs.tag == "geoip-shared-lan").Should().BeEqualTo(1);
+            var resolvedLocalSrc = cfg.route.rule_set!.Single(rs => rs.tag == "tun-local-src-ipset");
+            await Path.IsPathRooted(resolvedLocalSrc.path!).Should().BeTrue();
             await (cfg.http_clients is null).Should().BeTrue();
+
+            // If a verified static exclude local file disappears before config generation, generation must fail rather than degrading to remote
+            File.Delete(localSrsFile);
+            var afterDeleteResult = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
+            await afterDeleteResult.Success.Should().BeFalse();
         }
         finally
         {
@@ -778,7 +798,11 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
         await r2.port_range!.SequenceEqual(["27000:27010"]).Should().BeTrue();
 
         // Port 53 in pre-match bypass must be rejected when DNS hijack is active
-        config.TunModeItem.PreMatchBypassRules =
+        var dns53Cfg = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        dns53Cfg.TunModeItem.EnableTun = true;
+        dns53Cfg.TunModeItem.AutoRoute = true;
+        dns53Cfg.TunModeItem.AutoRedirect = true;
+        dns53Cfg.TunModeItem.PreMatchBypassRules =
         [
             new TunPreMatchBypassItem
             {
@@ -789,11 +813,15 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             }
         ];
         var dns53Validator = NodeValidatorResult.Empty();
-        _ = LinuxTunValidator.ValidateAndBuildSnapshot(baseCtx, dns53Validator, hasIndependentPreCore: false);
+        _ = LinuxTunValidator.ValidateAndBuildSnapshot(baseCtx with { AppConfig = dns53Cfg }, dns53Validator, hasIndependentPreCore: false);
         await dns53Validator.Success.Should().BeFalse();
 
         // UDP 443 in pre-match bypass emits shadow warning when routing blocks UDP 443
-        config.TunModeItem.PreMatchBypassRules =
+        var udp443Cfg = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        udp443Cfg.TunModeItem.EnableTun = true;
+        udp443Cfg.TunModeItem.AutoRoute = true;
+        udp443Cfg.TunModeItem.AutoRedirect = true;
+        udp443Cfg.TunModeItem.PreMatchBypassRules =
         [
             new TunPreMatchBypassItem
             {
@@ -804,8 +832,88 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             }
         ];
         var udp443Validator = NodeValidatorResult.Empty();
-        _ = LinuxTunValidator.ValidateAndBuildSnapshot(baseCtx, udp443Validator, hasIndependentPreCore: false);
+        _ = LinuxTunValidator.ValidateAndBuildSnapshot(baseCtx with { AppConfig = udp443Cfg }, udp443Validator, hasIndependentPreCore: false);
         await udp443Validator.Success.Should().BeTrue();
         await udp443Validator.Warnings.Should().NotBeEmpty();
+    }
+
+    [Test]
+    public async Task ValidateRouteExcludeAddressSet_ShouldRejectCorruptedSrsAndNonPureIpConditions()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"v2rayn-tun-whitelist-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 1. Corrupted 2-byte .srs must be rejected
+            var corruptedSrs = Path.Combine(tempDir, "corrupted-ip.srs");
+            await File.WriteAllBytesAsync(corruptedSrs, [0x01, 0x02]);
+            var okCorrupt = LinuxTunValidator.TryValidateRouteExcludeAddressSets(
+                ["corrupted-ip"],
+                routingItem: null,
+                localSrssDirOverride: tempDir,
+                out _,
+                out _);
+            await okCorrupt.Should().BeFalse();
+
+            // 2. Rules with port, source_ip_cidr, invert, domain, logical nested rules, or unknown fields must ALL be rejected
+            string[] disallowedRuleJsons =
+            [
+                """[{"ip_cidr":["198.51.100.0/24"],"port":[27000]}]""",
+                """[{"ip_cidr":["198.51.100.0/24"],"source_ip_cidr":["192.168.1.50/32"]}]""",
+                """[{"ip_cidr":["198.51.100.0/24"],"invert":true}]""",
+                """[{"domain_suffix":["example.com"]}]""",
+                """[{"type":"logical","mode":"and","rules":[{"ip_cidr":["198.51.100.0/24"]},{"domain":["example.com"]}]}]""",
+                """[{"ip_cidr":["198.51.100.0/24"],"unknown_field":123}]""",
+                """[{"ip_cidr":["198.51.100"]}]""",
+            ];
+
+            foreach (var badRules in disallowedRuleJsons)
+            {
+                var node = JsonNode.Parse(badRules);
+                var valid = LinuxTunValidator.ValidatePureIpRulesJsonArray(node, out _, out _);
+                await valid.Should().BeFalse().Because($"should reject non-pure-IP rule-set: {badRules}");
+            }
+
+            // 3. Single string ip_cidr (as produced by 'sing-box rule-set decompile' for single-CIDR sets) and string array must pass
+            var singleCidrJson = JsonNode.Parse("""[{"type":"default","ip_cidr":"198.51.100.0/24"}]""");
+            await LinuxTunValidator.ValidatePureIpRulesJsonArray(singleCidrJson, out var parsedSingle, out var singleReason)
+                .Should().BeTrue().Because(singleReason);
+            await parsedSingle[0].ip_cidr!.SequenceEqual(["198.51.100.0/24"]).Should().BeTrue();
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Test]
+    [Arguments("udp|198.51.100.0/24|27000-27100|src=")]
+    [Arguments("udp|198.51.100.0/24|27000|src=192.168.1.50/32|src=192.168.1.51/32")]
+    [Arguments("udp|198.51.100.0/24|27000|src=2001:db8::1/128")]
+    [Arguments("udp|2001:db8::/32|27000|src=192.168.1.50/32")]
+    [Arguments("udp|198.51.100.0/24junk|27000")]
+    [Arguments("udp|198.51.100.1/024|27000")]
+    [Arguments("udp|198.51.100.1/255.255.255.0|27000")]
+    [Arguments("udp|198.51.100|27000")]
+    [Arguments("udp|0.0.0.0/0|27000")]
+    [Arguments("udp|::/0|27000")]
+    [Arguments("udp|198.51.100.0/24|27000|")]
+    public async Task TryParsePreMatchBypassText_InvalidSourceOrMalformedCidr_ShouldFail(string badLine)
+    {
+        var ok = LinuxTunValidator.TryParsePreMatchBypassText(badLine, out var parsed, out _);
+        await ok.Should().BeFalse().Because($"expected rejection for: {badLine}");
+        await (parsed is null).Should().BeTrue();
+    }
+
+    private static async Task WriteValidTestSrsStubAsync(string path)
+    {
+        await using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        // sing-box .srs magic ("SRS") + version 1 + valid zlib-compressed non-empty payload
+        await fs.WriteAsync(new byte[] { (byte)'S', (byte)'R', (byte)'S', 0x01 });
+        await using var zlib = new ZLibStream(fs, CompressionLevel.Fastest, leaveOpen: true);
+        await zlib.WriteAsync(new byte[] { 0x01, 0x00, 0xFF, 0x00 });
     }
 }

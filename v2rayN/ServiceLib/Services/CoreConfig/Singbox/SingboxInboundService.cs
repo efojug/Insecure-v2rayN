@@ -67,20 +67,23 @@ public partial class CoreConfigSingboxService
                     ? null
                     : _config.TunModeItem.DnsMode.NullIfEmpty();
 
+                var enableIpv6 = context.LinuxTunOptions?.DualStack ?? (_config.TunModeItem.EnableIPv6Address == true);
                 var address = _config.TunModeItem.IPv4Address.NullIfEmpty() ?? Global.TunIPv4Address.First();
                 tunInbound.address = [address];
-                if (_config.TunModeItem.EnableIPv6Address == true)
+                if (enableIpv6)
                 {
                     var address6 = _config.TunModeItem.IPv6Address.NullIfEmpty() ?? Global.TunIPv6Address.First();
                     tunInbound.address.Add(address6);
                 }
-                tunInbound.route_exclude_address = _config.TunModeItem.RouteExcludeAddress;
+                tunInbound.route_exclude_address = _config.TunModeItem.RouteExcludeAddress?.ToList();
                 if (context.LinuxTunOptions is { } linuxTun)
                 {
+                    tunInbound.interface_name = linuxTun.TunInterfaceName;
+                    tunInbound.auto_route = true;
                     tunInbound.auto_redirect = true;
-                    tunInbound.include_interface = linuxTun.IncludeInterface;
-                    tunInbound.include_mac_address = linuxTun.IncludeMacAddress;
-                    tunInbound.route_exclude_address_set = linuxTun.RouteExcludeAddressSet;
+                    tunInbound.include_interface = linuxTun.IncludeInterface?.ToList();
+                    tunInbound.include_mac_address = linuxTun.IncludeMacAddress?.ToList();
+                    tunInbound.route_exclude_address_set = linuxTun.RouteExcludeAddressSet?.ToList();
                 }
 
                 _coreConfig.inbounds.Add(tunInbound);

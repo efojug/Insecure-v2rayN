@@ -118,7 +118,7 @@ public partial class CoreConfigSingboxService
 
         if (JsonNode.Parse(fullConfigTemplateItem) is not JsonObject fullConfigTemplateObject)
         {
-            return coreConfigObject;
+            throw new InvalidDataException("Full configuration template root must be a JSON object.");
         }
 
         // Process outbounds

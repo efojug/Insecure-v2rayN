@@ -33,6 +33,16 @@ public static class CoreConfigHandler
         {
             return result;
         }
+        if (node.ConfigType != EConfigType.Custom
+            && (result.Data is null || string.IsNullOrWhiteSpace(result.Data.ToString())))
+        {
+            result.Success = false;
+            if (result.Msg.IsNullOrEmpty() || result.Msg == string.Format(ResUI.SuccessfulConfiguration, ""))
+            {
+                result.Msg = ResUI.FailedGenDefaultConfiguration;
+            }
+            return result;
+        }
         if (fileName.IsNotEmpty() && result.Data != null)
         {
             await File.WriteAllTextAsync(fileName, result.Data.ToString());

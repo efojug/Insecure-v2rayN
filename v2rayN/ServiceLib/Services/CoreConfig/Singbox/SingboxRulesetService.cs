@@ -76,6 +76,10 @@ public partial class CoreConfigSingboxService
 
         //Local srs files address
         var localSrss = context.LinuxTunOptions?.LocalSrssDir ?? Utils.GetBinPath("srss");
+        var verifiedExcludeMap = context.LinuxTunOptions?.VerifiedExcludeRulesets;
+        var requiredStaticExcludeTags = context.LinuxTunOptions?.RouteExcludeAddressSet is { Count: > 0 } excludeList
+            ? new HashSet<string>(excludeList, StringComparer.Ordinal)
+            : null;
 
         //Add ruleset srs
         _coreConfig.route.rule_set = [];
@@ -84,6 +88,24 @@ public partial class CoreConfigSingboxService
         {
             if (item.IsNullOrEmpty())
             { continue; }
+
+            if (verifiedExcludeMap is not null && verifiedExcludeMap.TryGetValue(item, out var verifiedExcludeSet))
+            {
+                var clonedSet = JsonUtils.DeepCopy(verifiedExcludeSet);
+                if (string.Equals(clonedSet.type, "local", StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrWhiteSpace(clonedSet.path) || !File.Exists(clonedSet.path)))
+                {
+                    throw new InvalidDataException($"Verified static TUN exclude rule-set file disappeared before config generation: '{clonedSet.path}'");
+                }
+                _coreConfig.route.rule_set.Add(clonedSet);
+                continue;
+            }
+
+            if (requiredStaticExcludeTags?.Contains(item) == true)
+            {
+                throw new InvalidDataException($"Static TUN exclude rule-set '{item}' has no verified local/inline snapshot and must not fall back to remote download.");
+            }
+
             var customRuleset = customRulesets.FirstOrDefault(t => t.tag != null && t.tag.Equals(item));
             if (customRuleset is null)
             {

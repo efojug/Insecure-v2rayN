@@ -1093,7 +1093,7 @@ public class Utils
 
     public static async Task<string?> GetCliWrapOutput(string filePath, string? arg, CancellationToken cancellationToken = default)
     {
-        return await GetCliWrapOutput(filePath, arg != null ? new List<string>() { arg } : null, cancellationToken);
+        return await GetCliWrapOutput(filePath, arg != null ? new List<string>() { arg } : null, cancellationToken).ConfigureAwait(false);
     }
 
     public static async Task<string?> GetCliWrapOutput(string filePath, IEnumerable<string>? args, CancellationToken cancellationToken = default)
@@ -1113,7 +1113,7 @@ public class Utils
                 }
             }
 
-            var result = await cmd.ExecuteBufferedAsync(cancellationToken);
+            var result = await cmd.ExecuteBufferedAsync(cancellationToken).ConfigureAwait(false);
             if (result.IsSuccess)
             {
                 return result.StandardOutput ?? "";

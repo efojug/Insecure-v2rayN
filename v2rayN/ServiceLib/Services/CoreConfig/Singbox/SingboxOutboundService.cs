@@ -6,15 +6,6 @@ public partial class CoreConfigSingboxService
     {
         var proxyOutbounds = BuildAllProxyOutbounds();
         var outboundList = new List<BaseServer4Sbox>(proxyOutbounds);
-        if (context.IsTunEnabled && _config.TunModeItem.EnableBridge)
-        {
-            var tunBridgeOutbound = new Outbound4Sbox
-            {
-                type = "bridge",
-                tag = Global.SingboxBridgeTag,
-            };
-            outboundList.Add(tunBridgeOutbound);
-        }
         FillRangeProxy(outboundList, _coreConfig, true);
     }
 

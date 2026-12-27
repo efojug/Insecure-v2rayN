@@ -694,12 +694,20 @@ public partial class MainWindowViewModel : MyReactiveObject
                 return;
             }
 
+            var loadSucceeded = false;
             await Task.Run(async () =>
             {
-                await LoadCore(allResult.MainResult.Context, allResult.PreSocksResult?.Context);
-                await SysProxyHandler.UpdateSysProxy(_config, false);
-                await Task.Delay(1000);
+                loadSucceeded = await LoadCore(allResult.MainResult.Context, allResult.PreSocksResult?.Context);
+                if (loadSucceeded)
+                {
+                    await SysProxyHandler.UpdateSysProxy(_config, false);
+                    await Task.Delay(1000);
+                }
             });
+            if (!loadSucceeded)
+            {
+                return;
+            }
             RxSchedulers.MainThreadScheduler.Schedule(async () =>
             {
                 var result = await StatusBarViewModel.TestServerAvailability();
@@ -763,9 +771,9 @@ public partial class MainWindowViewModel : MyReactiveObject
         RxSchedulers.MainThreadScheduler.Schedule(() => BlReloadEnabled = enabled);
     }
 
-    private async Task LoadCore(CoreConfigContext? mainContext, CoreConfigContext? preContext)
+    private async Task<bool> LoadCore(CoreConfigContext? mainContext, CoreConfigContext? preContext)
     {
-        await CoreManager.Instance.LoadCore(mainContext, preContext);
+        return await CoreManager.Instance.LoadCore(mainContext, preContext);
     }
 
     #endregion core job
