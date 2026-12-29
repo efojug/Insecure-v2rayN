@@ -340,7 +340,7 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
                 case ECoreType.v2fly_v5:
                 case ECoreType.mihomo:
                     {
-                        curVersion = await CoreInfoManager.Instance.GetCoreVersionOrZero(type, cancellationToken);
+                        curVersion = await CoreInfoManager.Instance.RefreshCoreVersion(type, cancellationToken);
                         message = string.Format(ResUI.IsLatestCore, type, curVersion.ToStandardVersionString("v"));
                         url = string.Format(coreUrl, version);
                         break;
@@ -348,7 +348,7 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
 
                 case ECoreType.sing_box:
                     {
-                        curVersion = await CoreInfoManager.Instance.GetCoreVersionOrZero(type, cancellationToken);
+                        curVersion = await CoreInfoManager.Instance.RefreshCoreVersion(type, cancellationToken);
                         message = string.Format(ResUI.IsLatestCore, type, curVersion.ToStandardVersionString("v"));
                         url = string.Format(coreUrl, version, version.ToString().RemovePrefix("v"));
                         break;
