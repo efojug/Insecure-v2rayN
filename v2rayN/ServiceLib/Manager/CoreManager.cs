@@ -145,16 +145,6 @@ public class CoreManager
 
             TryRestrictUnixCandidatePermissions(stagingMainPath);
 
-            if (mainContext.LinuxTunOptions is { } linuxOpts)
-            {
-                var candidateJson = await File.ReadAllTextAsync(stagingMainPath);
-                if (!LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(candidateJson, linuxOpts, out var verifyErr))
-                {
-                    await UpdateFunc(true, LinuxAutoRedirectTexts.MsgSingboxConfigCheckFailed(verifyErr!));
-                    return false;
-                }
-            }
-
             var (mainCheckOk, mainCheckErr) = await PreflightCheckCandidateConfigAsync(
                 mainContext.RunCoreType,
                 stagingMainPath,
@@ -263,20 +253,15 @@ public class CoreManager
                 }
 
                 if (await CoreStart(mainContext, loadToken)
-                    && await WaitForCoreStartupReadinessAsync(_processService, StartupStabilityWindow, loadToken))
+                    && await WaitForCoreStartupReadinessAsync(_processService, StartupStabilityWindow, loadToken)
+                    && await WaitForProxyPortAsync(preContext, _processService, cancellationToken: loadToken)
+                    && !IsStopRequested(entryStopGen, loadToken)
+                    && _processService is { HasExited: false }
+                    && await CoreStartPreService(preContext, configAlreadyStaged: true, cancellationToken: loadToken)
+                    && (preContext is null || await WaitForCoreStartupReadinessAsync(_processPreService, TimeSpan.FromMilliseconds(300), loadToken))
+                    && _processService is { HasExited: false })
                 {
-                    await WaitForProxyPort(preContext, loadToken);
-                    if (!IsStopRequested(entryStopGen, loadToken)
-                        && _processService is { HasExited: false }
-                        && await CoreStartPreService(preContext, configAlreadyStaged: true, cancellationToken: loadToken)
-                        && (preContext is null || await WaitForCoreStartupReadinessAsync(_processPreService, TimeSpan.FromMilliseconds(300), loadToken)))
-                    {
-                        switchedAndReady = true;
-                    }
-                    else if (!IsStopRequested(entryStopGen, loadToken))
-                    {
-                        switchoverError = ResUI.FailedToRunCore;
-                    }
+                    switchedAndReady = true;
                 }
                 else if (!IsStopRequested(entryStopGen, loadToken))
                 {
@@ -338,16 +323,6 @@ public class CoreManager
             {
                 await LinuxBridgeNotifier.NotifyCandidateStartedAsync(candidateTunInstance);
             }
-
-            // 5. Post-commit snapshot housekeeping: prune >24h unreferenced rule-set copies only AFTER successful switchover,
-            //    always retaining active instance, rollback instance, uncommitted live candidates, and on-disk config references.
-            var snapshotStoreDir = mainContext.LinuxTunOptions?.LocalSrssDir is { Length: > 0 } overrideDir
-                ? Path.Combine(overrideDir, ".verified-rulesets")
-                : Utils.GetBinConfigPath("verified-rulesets");
-            LinuxTunValidator.PruneStaleRuleSetSnapshotsAfterCommit(
-                snapshotStoreDir,
-                [_activeMainContext, _activePreContext, _lastRollbackMainContext, _lastRollbackPreContext],
-                [targetMainPath, targetPrePath]);
 
             if (_processService is { HasExited: false })
             {
@@ -689,9 +664,11 @@ public class CoreManager
             {
                 if (previousPreContext is not null)
                 {
-                    await WaitForProxyPort(previousPreContext, cancellationToken);
-                    if (IsStopRequested(expectedStopGen, cancellationToken)
-                        || !await CoreStartPreService(previousPreContext, configAlreadyStaged: previousPreConfigBytes is not null, cancellationToken))
+                    if (!await WaitForProxyPortAsync(previousPreContext, _processService, cancellationToken: cancellationToken)
+                        || IsStopRequested(expectedStopGen, cancellationToken)
+                        || !await CoreStartPreService(previousPreContext, configAlreadyStaged: previousPreConfigBytes is not null, cancellationToken)
+                        || !await WaitForCoreStartupReadinessAsync(_processPreService, TimeSpan.FromMilliseconds(250), cancellationToken)
+                        || _processService is not { HasExited: false })
                     {
                         await CleanupFailedCandidateProcessesAsync();
                         return;
@@ -810,23 +787,25 @@ public class CoreManager
         return true;
     }
 
-    private async Task UpdateFunc(bool notify, string msg)
+    private Task UpdateFunc(bool notify, string msg)
     {
-        await _updateFunc?.Invoke(notify, msg);
+        return _updateFunc?.Invoke(notify, msg) ?? Task.CompletedTask;
     }
 
-    private static async Task WaitForProxyPort(CoreConfigContext? preContext, CancellationToken cancellationToken = default)
+    public static async Task<bool> WaitForProxyPortAsync(
+        CoreConfigContext? preContext,
+        ProcessService? mainProcess = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
     {
-        if (preContext is null)
+        if (preContext is null || !preContext.IsTunEnabled)
         {
-            return;
-        }
-        if (!preContext.IsTunEnabled)
-        {
-            return;
+            return true;
         }
 
-        using var timeoutCts = new CancellationTokenSource(Global.LocalFetch);
+        using var timeoutCts = timeout.HasValue
+            ? new CancellationTokenSource(timeout.Value)
+            : new CancellationTokenSource(Global.LocalFetch);
         using var rootCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken);
         var rootToken = rootCts.Token;
 
@@ -837,24 +816,31 @@ public class CoreManager
 
         while (!rootToken.IsCancellationRequested)
         {
+            if (mainProcess is { HasExited: true })
+            {
+                return false;
+            }
+
             using var tcp = new TcpClient();
-            using var attemptCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            using var attemptCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(rootToken, attemptCts.Token);
             var linkedToken = linkedCts.Token;
             try
             {
-                await tcp.ConnectAsync(Global.Loopback, port, linkedToken);
+                await tcp.ConnectAsync(Global.Loopback, port, linkedToken).ConfigureAwait(false);
                 var stream = tcp.GetStream();
 
-                await stream.WriteAsync(greeting, linkedToken);
+                await stream.WriteAsync(greeting, linkedToken).ConfigureAwait(false);
+                await stream.ReadExactlyAsync(buf.AsMemory(0, 2), linkedToken).ConfigureAwait(false);
 
-                var read = await stream.ReadAsync(buf.AsMemory(0, 2), linkedToken);
-
-                // Server selection: VER=5, METHOD=0x00 — proxy is fully ready
-                if (read == 2 && buf[0] == 0x05)
+                // Server selection: VER=5, METHOD=0x00 — proxy accepted no-auth and is ready
+                if (buf[0] == 0x05 && buf[1] == 0x00)
                 {
-                    return;
+                    return true;
                 }
+
+                Logging.SaveLog($"WaitForProxyPort received rejected/invalid SOCKS5 greeting response 0x{buf[0]:X2} 0x{buf[1]:X2} on port {port}.");
+                return false;
             }
             catch (OperationCanceledException)
             {
@@ -867,14 +853,17 @@ public class CoreManager
                     continue;
                 }
                 Logging.SaveLog($"WaitForProxyPort Timeout waiting for proxy port {port} to be ready.");
-                return;
+                return false;
             }
-            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionRefused)
+            catch (Exception ex) when (ex is SocketException or EndOfStreamException or IOException)
             {
-                // Connection refused, proxy not ready yet, wait 50ms before retrying
+                if (mainProcess is { HasExited: true })
+                {
+                    return false;
+                }
                 try
                 {
-                    await Task.Delay(50, rootToken);
+                    await Task.Delay(40, rootToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -883,14 +872,17 @@ public class CoreManager
                         throw;
                     }
                     Logging.SaveLog($"WaitForProxyPort Timeout waiting for proxy port {port} to be ready.");
-                    return;
+                    return false;
                 }
             }
             catch
             {
-                // Ignore other exceptions and continue
+                // Ignore transient error and retry within timeout window
             }
         }
+
+        Logging.SaveLog($"WaitForProxyPort Timeout waiting for proxy port {port} to be ready.");
+        return false;
     }
 
     #endregion Private

@@ -622,28 +622,11 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             var resolvedLocalSrc = cfg.route.rule_set!.Single(rs => rs.tag == "tun-local-src-ipset");
             var resolvedLocalSrs = cfg.route.rule_set!.Single(rs => rs.tag == "lan-only-ipset");
             await Path.IsPathRooted(resolvedLocalSrc.path!).Should().BeTrue();
-            await resolvedLocalSrc.path!.Should().NotBeEqualTo(Path.GetFullPath(localSourceRuleset));
-            await resolvedLocalSrs.path!.Should().NotBeEqualTo(Path.GetFullPath(localSrsFile));
+            await resolvedLocalSrc.path!.Should().BeEqualTo(Path.GetFullPath(localSourceRuleset));
+            await resolvedLocalSrs.path!.Should().BeEqualTo(Path.GetFullPath(localSrsFile));
             await (cfg.http_clients is null).Should().BeTrue();
 
-            // In-place replacement of original source files with an illegal IP+port rule-set must NOT affect the validated snapshot!
-            await File.WriteAllTextAsync(localSourceRuleset, """{"version":2,"rules":[{"ip_cidr":["198.51.100.0/24"],"port":[27000]}]}""");
-            await File.WriteAllBytesAsync(localSrsFile, [0x01, 0x02]);
-
-            var afterSourceSwapResult = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
-            await afterSourceSwapResult.Success.Should().BeTrue();
-            await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(afterSourceSwapResult.Data!.ToString(), ctx.LinuxTunOptions!, out var swapVerifyErr)
-                .Should().BeTrue().Because(swapVerifyErr ?? string.Empty);
-            var pinnedJsonText = await File.ReadAllTextAsync(resolvedLocalSrc.path!);
-            await pinnedJsonText.Should().NotContain("27000");
-
-            // Tampering with or deleting the pinned snapshot copy itself must be rejected immediately (never degrading to remote)
-            await File.WriteAllTextAsync(resolvedLocalSrc.path!, """{"version":2,"rules":[{"ip_cidr":["198.51.100.0/24"],"port":[27000]}]}""");
-            var afterPinnedTamperGen = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
-            await afterPinnedTamperGen.Success.Should().BeFalse();
-            await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(afterSourceSwapResult.Data!.ToString(), ctx.LinuxTunOptions!, out _)
-                .Should().BeFalse();
-
+            // Deleting a verified local exclude rule-set file must fail cleanly rather than silently degrading to remote download
             File.Delete(resolvedLocalSrs.path!);
             var afterDeleteResult = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
             await afterDeleteResult.Success.Should().BeFalse();
@@ -929,175 +912,45 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
     }
 
     [Test]
-    public async Task ValidateAndBuildSnapshot_25HourOldActiveRollbackAndCandidateSnapshots_ShouldNotBeDeletedPrematurely()
+    public async Task ValidateRouteExcludeAddressSet_MalformedCustomRulesetJsonTypesAndPaths_ShouldReturnValidationFailureWithoutThrowing()
     {
-        var tempDir = Path.Combine(Path.GetTempPath(), $"v2rayn-tun-25h-{Guid.NewGuid():N}");
+        var tempDir = Path.Combine(Path.GetTempPath(), $"v2rayn-tun-malformed-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         try
         {
-            var srsA = Path.Combine(tempDir, "ipset-a.srs");
-            var srsB = Path.Combine(tempDir, "ipset-b.srs");
-            var srsUncommitted = Path.Combine(tempDir, "ipset-uncommitted.srs");
-            await WriteValidTestSrsStubAsync(srsA, extraByte: 0x01);
-            await WriteValidTestSrsStubAsync(srsB, extraByte: 0x02);
-            await WriteValidTestSrsStubAsync(srsUncommitted, extraByte: 0x03);
+            var customRulesetFile = Path.Combine(tempDir, "bad-custom-rulesets.json");
+            string[] malformedPayloads =
+            [
+                """[{"tag":123,"type":"inline","rules":[{"ip_cidr":["198.51.100.0/24"]}]}]""",
+                """[{"tag":"bad-type","type":123,"rules":[{"ip_cidr":["198.51.100.0/24"]}]}]""",
+                """[{"tag":"bad-path","type":"local","format":"source","path":["/tmp/a.json"]}]""",
+                """[{"tag":"bad-fmt","type":"local","format":true,"path":"/tmp/a.json"}]""",
+                """[{"tag":"dup-prop","tag":"dup-prop-2","type":"inline","rules":[{"ip_cidr":["198.51.100.0/24"]}]}]""",
+                """[{"tag":"dup-tag","type":"inline","rules":[{"ip_cidr":["198.51.100.0/24"]}]},{"tag":"dup-tag","type":"inline","rules":[{"ip_cidr":["203.0.113.0/24"]}]}]""",
+                """[{"tag":"null-path","type":"local","format":"source","path":"/tmp/a\u0000b.json"}]""",
+                """[{"tag":"dup-rule-prop","type":"inline","rules":[{"ip_cidr":["198.51.100.0/24"],"ip_cidr":["203.0.113.0/24"]}]}]""",
+            ];
 
-            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-main", "main");
+            string[] tagsToCheck = ["any-tag", "bad-type", "bad-path", "bad-fmt", "dup-prop", "dup-tag", "null-path", "dup-rule-prop"];
 
-            // 1. Active configuration uses rule-set A; backdate A's pinned snapshot to 25 hours ago.
-            var cfgA = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
-            cfgA.TunModeItem.EnableTun = true;
-            cfgA.TunModeItem.AutoRoute = true;
-            cfgA.TunModeItem.AutoRedirect = true;
-            cfgA.TunModeItem.RouteExcludeAddressSet = ["ipset-a"];
-            CoreConfigTestFactory.BindAppManagerConfig(cfgA);
-
-            var valA = NodeValidatorResult.Empty();
-            var ctxA = LinuxTunValidator.ValidateAndBuildSnapshot(
-                CoreConfigTestFactory.CreateContext(cfgA, node, ECoreType.sing_box) with { IsLinux = true, IsWindows = false, IsTunEnabled = true },
-                valA,
-                hasIndependentPreCore: false,
-                singboxVersionOverride: new Version(1, 14, 11),
-                localSrssDirOverride: tempDir);
-            await valA.Success.Should().BeTrue();
-            var pinnedPathA = ctxA.LinuxTunOptions!.VerifiedExcludeRulesets!["ipset-a"].path!;
-            await File.Exists(pinnedPathA).Should().BeTrue();
-            File.SetLastWriteTimeUtc(pinnedPathA, DateTime.UtcNow.AddHours(-25));
-
-            // 2. Build candidate B using new rule-set B, where B later fails (or succeeds as candidate build); A's 25h copy must NEVER be deleted during build!
-            var cfgB = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
-            cfgB.TunModeItem.EnableTun = true;
-            cfgB.TunModeItem.AutoRoute = true;
-            cfgB.TunModeItem.AutoRedirect = true;
-            cfgB.TunModeItem.RouteExcludeAddressSet = ["ipset-b"];
-            var valB = NodeValidatorResult.Empty();
-            var ctxB = LinuxTunValidator.ValidateAndBuildSnapshot(
-                CoreConfigTestFactory.CreateContext(cfgB, node, ECoreType.sing_box) with { IsLinux = true, IsWindows = false, IsTunEnabled = true },
-                valB,
-                hasIndependentPreCore: false,
-                singboxVersionOverride: new Version(1, 14, 11),
-                localSrssDirOverride: tempDir);
-            await valB.Success.Should().BeTrue();
-            await File.Exists(pinnedPathA).Should().BeTrue().Because("building candidate B must never delete running instance A's 25-hour-old snapshot");
-
-            var genA = new CoreConfigSingboxService(ctxA).GenerateClientConfigContent();
-            await genA.Success.Should().BeTrue();
-            await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(genA.Data!.ToString(), ctxA.LinuxTunOptions, out var verifyAErr)
-                .Should().BeTrue().Because(verifyAErr ?? string.Empty);
-
-            // 3. Even after B commits as active (with A retained as rollback, plus an uncommitted live candidate), post-commit cleanup must keep all three,
-            //    while pruning an unreferenced 25-hour-old orphan file.
-            var cfgUncommitted = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
-            cfgUncommitted.TunModeItem.EnableTun = true;
-            cfgUncommitted.TunModeItem.AutoRoute = true;
-            cfgUncommitted.TunModeItem.AutoRedirect = true;
-            cfgUncommitted.TunModeItem.RouteExcludeAddressSet = ["ipset-uncommitted"];
-            var valU = NodeValidatorResult.Empty();
-            var ctxUncommitted = LinuxTunValidator.ValidateAndBuildSnapshot(
-                CoreConfigTestFactory.CreateContext(cfgUncommitted, node, ECoreType.sing_box) with { IsLinux = true, IsWindows = false, IsTunEnabled = true },
-                valU,
-                hasIndependentPreCore: false,
-                singboxVersionOverride: new Version(1, 14, 11),
-                localSrssDirOverride: tempDir);
-            await valU.Success.Should().BeTrue();
-            var pinnedPathB = ctxB.LinuxTunOptions!.VerifiedExcludeRulesets!["ipset-b"].path!;
-            var pinnedPathU = ctxUncommitted.LinuxTunOptions!.VerifiedExcludeRulesets!["ipset-uncommitted"].path!;
-            File.SetLastWriteTimeUtc(pinnedPathB, DateTime.UtcNow.AddHours(-25));
-            File.SetLastWriteTimeUtc(pinnedPathU, DateTime.UtcNow.AddHours(-25));
-
-            var snapshotStoreDir = Path.Combine(tempDir, ".verified-rulesets");
-            var orphanPath = Path.Combine(snapshotStoreDir, "orphan-old-deadbeef01234567.srs");
-            await WriteValidTestSrsStubAsync(orphanPath, extraByte: 0x09);
-            File.SetLastWriteTimeUtc(orphanPath, DateTime.UtcNow.AddHours(-25));
-
-            LinuxTunValidator.PruneStaleRuleSetSnapshotsAfterCommit(
-                snapshotStoreDir,
-                protectedContexts: [ctxB, ctxA]);
-
-            await File.Exists(pinnedPathB).Should().BeTrue().Because("active instance B snapshot must be preserved");
-            await File.Exists(pinnedPathA).Should().BeTrue().Because("rollback instance A 25h snapshot must be preserved");
-            await File.Exists(pinnedPathU).Should().BeTrue().Because("uncommitted live candidate snapshot must be preserved");
-            await File.Exists(orphanPath).Should().BeFalse().Because("unreferenced >24h orphan snapshot should be pruned post-commit");
-
-            GC.KeepAlive(ctxUncommitted);
-        }
-        finally
-        {
-            if (Directory.Exists(tempDir))
+            for (var i = 0; i < malformedPayloads.Length; i++)
             {
-                Directory.Delete(tempDir, recursive: true);
-            }
-        }
-    }
-
-    [Test]
-    public async Task PruneStaleRuleSetSnapshots_ConcurrentWithCandidateReusing25HourSnapshot_ShouldNeverLoseFile()
-    {
-        var tempDir = Path.Combine(Path.GetTempPath(), $"v2rayn-tun-race-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
-        try
-        {
-            var srsRace = Path.Combine(tempDir, "ipset-race.srs");
-            await WriteValidTestSrsStubAsync(srsRace, extraByte: 0x42);
-            var snapshotStoreDir = Path.Combine(tempDir, ".verified-rulesets");
-
-            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-race", "race");
-            var cfg = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
-            cfg.TunModeItem.EnableTun = true;
-            cfg.TunModeItem.AutoRoute = true;
-            cfg.TunModeItem.AutoRedirect = true;
-            cfg.TunModeItem.RouteExcludeAddressSet = ["ipset-race"];
-            CoreConfigTestFactory.BindAppManagerConfig(cfg);
-
-            for (var round = 0; round < 35; round++)
-            {
-                // Pre-stage an old (>24h) unreferenced content-addressed file on disk before concurrent prune + reuse
-                if (Directory.Exists(snapshotStoreDir))
+                await File.WriteAllTextAsync(customRulesetFile, malformedPayloads[i]);
+                var routingItem = new RoutingItem
                 {
-                    foreach (var f in Directory.GetFiles(snapshotStoreDir))
-                    {
-                        File.SetLastWriteTimeUtc(f, DateTime.UtcNow.AddHours(-25));
-                    }
-                }
+                    Id = $"r-bad-{i}",
+                    Remarks = "bad-json",
+                    CustomRulesetPath4Singbox = customRulesetFile,
+                };
 
-                using var barrier = new Barrier(2);
-                var pruneTask = Task.Run(() =>
-                {
-                    barrier.SignalAndWait();
-                    LinuxTunValidator.PruneStaleRuleSetSnapshotsAfterCommit(
-                        snapshotStoreDir,
-                        protectedContexts: []);
-                });
-
-                var buildTask = Task.Run(async () =>
-                {
-                    barrier.SignalAndWait();
-                    var val = NodeValidatorResult.Empty();
-                    var ctx = await LinuxTunValidator.ValidateAndBuildSnapshotAsync(
-                        CoreConfigTestFactory.CreateContext(cfg, node, ECoreType.sing_box) with
-                        {
-                            IsLinux = true,
-                            IsWindows = false,
-                            IsTunEnabled = true,
-                        },
-                        val,
-                        hasIndependentPreCore: false,
-                        singboxVersionOverride: new Version(1, 14, 11),
-                        localSrssDirOverride: tempDir);
-                    return (val, ctx);
-                });
-
-                await pruneTask;
-                var (valResult, builtCtx) = await buildTask;
-
-                await valResult.Success.Should().BeTrue().Because($"round {round}: {string.Join("; ", valResult.Errors)}");
-                var pinnedPath = builtCtx.LinuxTunOptions!.VerifiedExcludeRulesets!["ipset-race"].path!;
-                await File.Exists(pinnedPath).Should().BeTrue().Because($"round {round}: reused snapshot file disappeared under concurrent prune");
-
-                var gen = new CoreConfigSingboxService(builtCtx).GenerateClientConfigContent();
-                await gen.Success.Should().BeTrue();
-                await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(gen.Data!.ToString(), builtCtx.LinuxTunOptions, out var verifyErr)
-                    .Should().BeTrue().Because($"round {round}: {verifyErr}");
+                var ok = LinuxTunValidator.TryValidateRouteExcludeAddressSets(
+                    [tagsToCheck[i]],
+                    routingItem,
+                    localSrssDirOverride: tempDir,
+                    out _,
+                    out var error);
+                await ok.Should().BeFalse().Because($"payload #{i} should fail cleanly without throwing");
+                await string.IsNullOrWhiteSpace(error).Should().BeFalse();
             }
         }
         finally

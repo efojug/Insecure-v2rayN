@@ -77,7 +77,6 @@ public partial class CoreConfigSingboxService
         //Local srs files address
         var localSrss = context.LinuxTunOptions?.LocalSrssDir ?? Utils.GetBinPath("srss");
         var verifiedExcludeMap = context.LinuxTunOptions?.VerifiedExcludeRulesets;
-        var verifiedExcludeHashes = context.LinuxTunOptions?.VerifiedExcludeRulesetHashes;
         var requiredStaticExcludeTags = context.LinuxTunOptions?.RouteExcludeAddressSet is { Count: > 0 } excludeList
             ? new HashSet<string>(excludeList, StringComparer.Ordinal)
             : null;
@@ -93,18 +92,10 @@ public partial class CoreConfigSingboxService
             if (verifiedExcludeMap is not null && verifiedExcludeMap.TryGetValue(item, out var verifiedExcludeSet))
             {
                 var clonedSet = JsonUtils.DeepCopy(verifiedExcludeSet);
-                if (string.Equals(clonedSet.type, "local", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(clonedSet.type, "local", StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrWhiteSpace(clonedSet.path) || !File.Exists(clonedSet.path)))
                 {
-                    if (string.IsNullOrWhiteSpace(clonedSet.path) || !File.Exists(clonedSet.path))
-                    {
-                        throw new InvalidDataException($"Verified static TUN exclude rule-set snapshot disappeared before config generation: '{clonedSet.path}'");
-                    }
-                    if (verifiedExcludeHashes is not null
-                        && verifiedExcludeHashes.TryGetValue(item, out var expectedSha256)
-                        && !string.Equals(LinuxTunValidator.ComputeFileSha256Hex(clonedSet.path), expectedSha256, StringComparison.OrdinalIgnoreCase))
-                    {
-                        throw new InvalidDataException($"Verified static TUN exclude rule-set snapshot failed SHA-256 check: '{clonedSet.path}'");
-                    }
+                    throw new InvalidDataException($"Verified static TUN exclude rule-set file not found: '{clonedSet.path}'");
                 }
                 _coreConfig.route.rule_set.Add(clonedSet);
                 continue;

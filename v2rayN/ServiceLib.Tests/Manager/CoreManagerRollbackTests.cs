@@ -264,6 +264,108 @@ public class CoreManagerRollbackTests
         }
     }
 
+    [Test]
+    public async Task WaitForProxyPortAsync_AndUninitializedUpdateFunc_ShouldValidateSocks5MethodAndNotThrowOnNullCallback()
+    {
+        // 1. Uninitialized CoreManager instance must not throw NullReferenceException when UpdateFunc is invoked
+        var freshManager = new CoreManager();
+        var nullLoadOk = await freshManager.LoadCore(mainContext: null, preContext: null);
+        await nullLoadOk.Should().BeFalse();
+
+        var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+
+        // 2. Segmented SOCKS5 response (0x05 then 0x00 in separate writes) -> must succeed
+        await using (var splitServer = new LoopbackMockSocksServer(async stream =>
+        {
+            var req = new byte[3];
+            await stream.ReadExactlyAsync(req);
+            await stream.WriteAsync(new byte[] { 0x05 });
+            await stream.FlushAsync();
+            await Task.Delay(15);
+            await stream.WriteAsync(new byte[] { 0x00 });
+            await stream.FlushAsync();
+        }))
+        {
+            var preNode = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "pre-ok", "pre-ok");
+            preNode.Port = splitServer.Port;
+            var preCtx = CoreConfigTestFactory.CreateContext(config, preNode, ECoreType.sing_box) with { IsTunEnabled = true };
+            var ready = await CoreManager.WaitForProxyPortAsync(preCtx, timeout: TimeSpan.FromSeconds(1));
+            await ready.Should().BeTrue();
+        }
+
+        // 3. Explicit SOCKS5 method rejection (0x05 0xFF) -> must fail immediately
+        await using (var rejectServer = new LoopbackMockSocksServer(async stream =>
+        {
+            var req = new byte[3];
+            await stream.ReadExactlyAsync(req);
+            await stream.WriteAsync(new byte[] { 0x05, 0xFF });
+            await stream.FlushAsync();
+        }))
+        {
+            var preNode = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "pre-reject", "pre-reject");
+            preNode.Port = rejectServer.Port;
+            var preCtx = CoreConfigTestFactory.CreateContext(config, preNode, ECoreType.sing_box) with { IsTunEnabled = true };
+            var ready = await CoreManager.WaitForProxyPortAsync(preCtx, timeout: TimeSpan.FromSeconds(1));
+            await ready.Should().BeFalse();
+        }
+
+        // 4. Silent server timeout -> must return false instead of silently succeeding
+        await using (var silentServer = new LoopbackMockSocksServer(async _ =>
+        {
+            await Task.Delay(600);
+        }))
+        {
+            var preNode = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "pre-timeout", "pre-timeout");
+            preNode.Port = silentServer.Port;
+            var preCtx = CoreConfigTestFactory.CreateContext(config, preNode, ECoreType.sing_box) with { IsTunEnabled = true };
+            var ready = await CoreManager.WaitForProxyPortAsync(preCtx, timeout: TimeSpan.FromMilliseconds(220));
+            await ready.Should().BeFalse();
+        }
+    }
+
+    private sealed class LoopbackMockSocksServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _acceptLoop;
+
+        public int Port { get; }
+
+        public LoopbackMockSocksServer(Func<NetworkStream, Task> handler)
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _acceptLoop = Task.Run(async () =>
+            {
+                while (!_cts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        using var client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                        await using var stream = client.GetStream();
+                        await handler(stream);
+                    }
+                    catch
+                    {
+                        if (_cts.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            try { await _acceptLoop; } catch { }
+            _cts.Dispose();
+        }
+    }
+
     private static async Task<int> WaitForNewPidAsync(string pidFile, int previousPid, TimeSpan timeout)
     {
         var sw = Stopwatch.StartNew();
