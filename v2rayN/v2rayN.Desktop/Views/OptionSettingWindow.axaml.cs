@@ -141,6 +141,8 @@ public partial class OptionSettingWindow : WindowBase<OptionSettingViewModel>
             this.Bind(ViewModel, vm => vm.TunRouteExcludeAddressSet, v => v.txtTunRouteExcludeAddressSet.Text).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunPreMatchBypass, v => v.txtTunPreMatchBypass.Text).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunBridgeNotifySocketPath, v => v.txtTunBridgeNotifySocket.Text).DisposeWith(disposables);
+            this.OneWayBind(ViewModel, vm => vm.LinuxTunServiceStatus, v => v.txtLinuxTunServiceStatus.Text).DisposeWith(disposables);
+            this.BindCommand(ViewModel, vm => vm.InstallLinuxTunServiceCmd, v => v.btnInstallLinuxTunService).DisposeWith(disposables);
 
             this.Bind(ViewModel, vm => vm.CoreType1, v => v.cmbCoreType1.SelectedValue).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.CoreType2, v => v.cmbCoreType2.SelectedValue).DisposeWith(disposables);

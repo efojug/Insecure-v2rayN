@@ -20,8 +20,8 @@ public class CoreManager
     private CancellationTokenSource? _activeLoadCts;
     private long _stopGeneration;
 
-    private ProcessService? _processService;
-    private ProcessService? _processPreService;
+    private ICoreProcess? _processService;
+    private ICoreProcess? _processPreService;
     private LinuxTunInstanceRecord? _activeLinuxTunInstance;
     private CoreConfigContext? _activeMainContext;
     private CoreConfigContext? _activePreContext;
@@ -50,11 +50,18 @@ public class CoreManager
             var toPath = Utils.GetBinPath("");
             if (fromPath != toPath)
             {
-                FileUtils.CopyDirectory(fromPath, toPath, true, false);
+                if (Utils.IsLinux() && Utils.IsPackagedInstall())
+                {
+                    SyncLinuxPackagedDataAssetsAndPurgeDuplicateCores(fromPath, toPath);
+                }
+                else
+                {
+                    FileUtils.CopyDirectory(fromPath, toPath, true, false);
+                }
             }
         }
 
-        if (Utils.IsNonWindows())
+        if (Utils.IsNonWindows() && !(Utils.IsLinux() && Utils.IsPackagedInstall()))
         {
             var coreInfo = CoreInfoManager.Instance.GetCoreInfo();
             foreach (var it in coreInfo)
@@ -77,6 +84,49 @@ public class CoreManager
                     }
                 }
             }
+        }
+    }
+
+    private static void SyncLinuxPackagedDataAssetsAndPurgeDuplicateCores(string packagedBinDir, string userBinDir)
+    {
+        try
+        {
+            if (Directory.Exists(packagedBinDir))
+            {
+                Directory.CreateDirectory(userBinDir);
+
+                // Copy only non-executable Geo/rule data files to ~/.local/share/v2rayN/bin (never core binaries).
+                foreach (var file in new DirectoryInfo(packagedBinDir).GetFiles())
+                {
+                    var dstFile = Path.Combine(userBinDir, file.Name);
+                    if (!File.Exists(dstFile))
+                    {
+                        file.CopyTo(dstFile, overwrite: false);
+                    }
+                }
+
+                var packagedSrss = Path.Combine(packagedBinDir, "srss");
+                if (Directory.Exists(packagedSrss))
+                {
+                    FileUtils.CopyDirectory(packagedSrss, Path.Combine(userBinDir, "srss"), recursive: true, overwrite: false);
+                }
+            }
+
+            // Remove historical duplicate core folders under ~/.local/share/v2rayN/bin when packaged /opt/v2rayN/bin owns them.
+            string[] coreSubDirs = ["sing_box", "xray", "mihomo", "v2fly", "v2fly_v5"];
+            foreach (var sub in coreSubDirs)
+            {
+                var packagedCoreSub = Path.Combine(packagedBinDir, sub);
+                var staleUserCoreSub = Path.Combine(userBinDir, sub);
+                if (Directory.Exists(packagedCoreSub) && Directory.Exists(staleUserCoreSub))
+                {
+                    try { Directory.Delete(staleUserCoreSub, recursive: true); } catch { }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
         }
     }
 
@@ -373,7 +423,7 @@ public class CoreManager
         await UpdateFunc(false, configPath);
 
         var coreInfo = CoreInfoManager.Instance.GetCoreInfo(coreType);
-        return await RunProcess(coreInfo, fileName, true, false);
+        return await RunProcess(coreInfo, fileName, true, false) as ProcessService;
     }
 
     public async Task<ProcessService?> LoadCoreConfigSpeedtest(ServerTestItem testItem)
@@ -395,7 +445,7 @@ public class CoreManager
 
         var coreType = context.RunCoreType;
         var coreInfo = CoreInfoManager.Instance.GetCoreInfo(coreType);
-        return await RunProcess(coreInfo, fileName, true, false);
+        return await RunProcess(coreInfo, fileName, true, false) as ProcessService;
     }
 
     public async Task CoreStop()
@@ -575,7 +625,7 @@ public class CoreManager
     }
 
     private static async Task<bool> WaitForCoreStartupReadinessAsync(
-        ProcessService? proc,
+        ICoreProcess? proc,
         TimeSpan stabilityWindow,
         CancellationToken cancellationToken = default)
     {
@@ -794,7 +844,7 @@ public class CoreManager
 
     public static async Task<bool> WaitForProxyPortAsync(
         CoreConfigContext? preContext,
-        ProcessService? mainProcess = null,
+        ICoreProcess? mainProcess = null,
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
@@ -902,7 +952,7 @@ public class CoreManager
             && isNonWindows;
     }
 
-    private async Task<ProcessService?> RunProcess(
+    private async Task<ICoreProcess?> RunProcess(
         CoreInfo? coreInfo,
         string configPath,
         bool displayLog,
@@ -923,6 +973,27 @@ public class CoreManager
             if (mayNeedSudo
                 && ShouldRunAsSudo(isTunLaunch, coreInfo.CoreType, Utils.IsNonWindows()))
             {
+                if (Utils.IsLinux())
+                {
+                    if (Environment.IsPrivilegedProcess)
+                    {
+                        return await RunProcessNormal(fileName, coreInfo, configPath, displayLog, cancellationToken);
+                    }
+
+                    var remoteProc = await LinuxTunServiceManager.StartCoreViaServiceAsync(
+                        coreInfo!,
+                        configPath,
+                        displayLog,
+                        _updateFunc,
+                        cancellationToken: cancellationToken);
+                    if (cancellationToken.IsCancellationRequested && remoteProc is not null)
+                    {
+                        try { await remoteProc.StopAsync(); remoteProc.Dispose(); } catch { }
+                        cancellationToken.ThrowIfCancellationRequested();
+                    }
+                    return remoteProc;
+                }
+
                 await CoreAdminManager.Instance.Init(_config, _updateFunc);
                 var sudoProc = await CoreAdminManager.Instance.RunProcessAsLinuxSudo(fileName, coreInfo, configPath);
                 _linuxSudo = sudoProc is not null;

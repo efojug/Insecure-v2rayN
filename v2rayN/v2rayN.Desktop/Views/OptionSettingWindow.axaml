@@ -977,7 +977,7 @@
                         Margin="{StaticResource Margin4}"
                         ColumnDefinitions="Auto,Auto,*"
                         DockPanel.Dock="Top"
-                        RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto">
+                        RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto">
 
                         <TextBlock
                             Grid.Row="1"
@@ -1295,6 +1295,37 @@
                             VerticalAlignment="Center"
                             IsVisible="{Binding BlIsLinux}"
                             Text="{x:Static common:LinuxAutoRedirectTexts.TbTunBridgeNotifySocketTip}"
+                            TextWrapping="Wrap" />
+
+                        <TextBlock
+                            Grid.Row="19"
+                            Grid.Column="0"
+                            Margin="{StaticResource Margin4}"
+                            VerticalAlignment="Center"
+                            IsVisible="{Binding BlIsLinux}"
+                            Text="{x:Static common:LinuxAutoRedirectTexts.TbLinuxTunService}" />
+                        <StackPanel
+                            Grid.Row="19"
+                            Grid.Column="1"
+                            Margin="{StaticResource Margin4}"
+                            HorizontalAlignment="Left"
+                            IsVisible="{Binding BlIsLinux}"
+                            Orientation="Horizontal"
+                            Spacing="8">
+                            <TextBlock
+                                x:Name="txtLinuxTunServiceStatus"
+                                VerticalAlignment="Center" />
+                            <Button
+                                x:Name="btnInstallLinuxTunService"
+                                Content="{x:Static common:LinuxAutoRedirectTexts.BtnInstallOrRepairTunService}" />
+                        </StackPanel>
+                        <TextBlock
+                            Grid.Row="19"
+                            Grid.Column="2"
+                            Margin="{StaticResource Margin4}"
+                            VerticalAlignment="Center"
+                            IsVisible="{Binding BlIsLinux}"
+                            Text="{x:Static common:LinuxAutoRedirectTexts.TbLinuxTunServiceTip}"
                             TextWrapping="Wrap" />
                     </Grid>
                 </ScrollViewer>

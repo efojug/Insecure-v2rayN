@@ -1,6 +1,14 @@
 namespace ServiceLib.Services;
 
-public class ProcessService : IDisposable
+public interface ICoreProcess : IDisposable
+{
+    int Id { get; }
+    IntPtr Handle { get; }
+    bool HasExited { get; }
+    Task StopAsync();
+}
+
+public class ProcessService : ICoreProcess
 {
     private readonly Process _process;
     private readonly Func<bool, string, Task>? _updateFunc;

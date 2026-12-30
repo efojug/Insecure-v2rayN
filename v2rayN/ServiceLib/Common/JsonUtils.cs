@@ -224,6 +224,8 @@ public class JsonUtils
 [JsonSerializable(typeof(TransportExtraItem))]
 [JsonSerializable(typeof(MuxExtraItem))]
 [JsonSerializable(typeof(LinuxBridgeNotifyPayload))]
+[JsonSerializable(typeof(LinuxTunHelperRequest))]
+[JsonSerializable(typeof(LinuxTunHelperEvent))]
 [JsonSerializable(typeof(TunPreMatchBypassItem))]
 [JsonSerializable(typeof(List<TunPreMatchBypassItem>))]
 [JsonSerializable(typeof(TrafficItem))]

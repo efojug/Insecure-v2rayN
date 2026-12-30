@@ -108,6 +108,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
     [Reactive] public partial string TunRouteExcludeAddressSet { get; set; }
     [Reactive] public partial string TunPreMatchBypass { get; set; }
     [Reactive] public partial string TunBridgeNotifySocketPath { get; set; }
+    [Reactive] public partial string LinuxTunServiceStatus { get; set; }
 
     #endregion Tun mode
 
@@ -126,6 +127,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
     #endregion CoreType
 
     public ReactiveCommand<RxVoid, RxVoid> SaveCmd { get; }
+    public ReactiveCommand<RxVoid, RxVoid> InstallLinuxTunServiceCmd { get; }
 
     public OptionSettingViewModel()
     {
@@ -134,13 +136,50 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         BlIsLinux = Utils.IsLinux();
         BlIsIsMacOS = Utils.IsMacOS();
         BlIsNonWindows = Utils.IsNonWindows();
+        RefreshLinuxTunServiceStatus();
 
         SaveCmd = ReactiveCommand.CreateFromTask(async () =>
         {
             await SaveSettingAsync();
         });
+        InstallLinuxTunServiceCmd = ReactiveCommand.CreateFromTask(async () =>
+        {
+            await InstallOrRepairLinuxTunServiceAsync();
+        });
 
         _ = Init();
+    }
+
+    private void RefreshLinuxTunServiceStatus()
+    {
+        if (!BlIsLinux)
+        {
+            LinuxTunServiceStatus = string.Empty;
+            return;
+        }
+
+        LinuxTunServiceStatus = (Environment.IsPrivilegedProcess || LinuxTunServiceManager.IsTunServiceReady(retryWindowMs: 0))
+            ? LinuxAutoRedirectTexts.MsgLinuxTunServiceReady
+            : LinuxAutoRedirectTexts.MsgLinuxTunServiceNotReady;
+    }
+
+    private async Task InstallOrRepairLinuxTunServiceAsync()
+    {
+        if (!BlIsLinux)
+        {
+            return;
+        }
+
+        var (ok, err) = await LinuxTunServiceManager.InstallOrRepairServiceViaPkexecAsync();
+        RefreshLinuxTunServiceStatus();
+        if (ok)
+        {
+            NoticeManager.Instance.Enqueue(LinuxAutoRedirectTexts.MsgLinuxTunServiceInstalledOk);
+        }
+        else if (!string.IsNullOrWhiteSpace(err))
+        {
+            NoticeManager.Instance.Enqueue(err);
+        }
     }
 
     private async Task Init()

@@ -654,7 +654,116 @@ jobs:
           rsync -av "$HOME/debbuild/" "$GITHUB_WORKSPACE/dist/deb/"
           find "$GITHUB_WORKSPACE/dist/deb" -name "v2rayn_*_amd64.deb" \
             -exec mv {} "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb" \;
+
+          # 注入权限受限的 v2rayn-tun.service、v2rayn 用户组自动授权及 /opt/v2rayN/bin 单份核心 0755 权限（不改动上游 scripts/package-debian.sh）
+          DEB_REPACK_DIR="$(mktemp -d)"
+          dpkg-deb -R "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb" "$DEB_REPACK_DIR"
+          for bin_file in \
+            "$DEB_REPACK_DIR/opt/v2rayN/v2rayN" \
+            "$DEB_REPACK_DIR/opt/v2rayN/AmazTool" \
+            "$DEB_REPACK_DIR/opt/v2rayN/bin/sing_box/sing-box" \
+            "$DEB_REPACK_DIR/opt/v2rayN/bin/xray/xray" \
+            "$DEB_REPACK_DIR/opt/v2rayN/bin/mihomo/mihomo"; do
+            [[ -f "$bin_file" ]] && chmod 0755 "$bin_file" || true
+          done
+
+          install -d -m 0755 "$DEB_REPACK_DIR/usr/lib/systemd/system"
+          cat > "$DEB_REPACK_DIR/usr/lib/systemd/system/v2rayn-tun.service" <<'UNIT_EOF'
+          [Unit]
+          Description=v2rayN Restricted TUN Core Helper Service
+          After=network.target
+
+          [Service]
+          Type=simple
+          ExecStart=/opt/v2rayN/v2rayN --tun-helper-daemon
+          RuntimeDirectory=v2rayn-tun
+          RuntimeDirectoryMode=0755
+          StateDirectory=v2rayn-tun
+          StateDirectoryMode=0750
+          Group=v2rayn
+          Restart=on-failure
+          RestartSec=2
+
+          CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+          AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+          NoNewPrivileges=yes
+
+          ProtectSystem=strict
+          ProtectHome=read-only
+          PrivateTmp=yes
+          ProtectKernelModules=yes
+          ProtectKernelLogs=yes
+          ProtectControlGroups=yes
+          ProtectClock=yes
+          ProtectHostname=yes
+          RestrictSUIDSGID=yes
+          LockPersonality=yes
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT_EOF
+          sed -i 's/^          //' "$DEB_REPACK_DIR/usr/lib/systemd/system/v2rayn-tun.service"
+          chmod 0644 "$DEB_REPACK_DIR/usr/lib/systemd/system/v2rayn-tun.service"
+
+          cat > "$DEB_REPACK_DIR/DEBIAN/postinst" <<'POSTINST_EOF'
+          #!/bin/sh
+          set -e
+          update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+          fi
+
+          if ! getent group v2rayn >/dev/null 2>&1; then
+            groupadd --system v2rayn >/dev/null 2>&1 || addgroup --system v2rayn >/dev/null 2>&1 || true
+          fi
+
+          add_user_to_v2rayn() {
+            u="$1"
+            if [ -n "$u" ] && [ "$u" != "root" ] && id "$u" >/dev/null 2>&1; then
+              usermod -aG v2rayn "$u" >/dev/null 2>&1 || true
+            fi
+          }
+
+          [ -n "${SUDO_USER:-}" ] && add_user_to_v2rayn "$SUDO_USER"
+          if [ -n "${PKEXEC_UID:-}" ]; then
+            pk_user="$(id -nu "$PKEXEC_UID" 2>/dev/null || true)"
+            add_user_to_v2rayn "$pk_user"
+          fi
+          for admin_grp in sudo wheel adm; do
+            members="$(getent group "$admin_grp" 2>/dev/null | awk -F: '{print $4}' | tr ',' ' ')"
+            for m in $members; do
+              add_user_to_v2rayn "$m"
+            done
+          done
+
+          if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable v2rayn-tun.service >/dev/null 2>&1 || true
+            systemctl restart v2rayn-tun.service >/dev/null 2>&1 || true
+          fi
+          exit 0
+          POSTINST_EOF
+          sed -i 's/^          //' "$DEB_REPACK_DIR/DEBIAN/postinst"
+          chmod 0755 "$DEB_REPACK_DIR/DEBIAN/postinst"
+
+          cat > "$DEB_REPACK_DIR/DEBIAN/prerm" <<'PRERM_EOF'
+          #!/bin/sh
+          set -e
+          if [ "${1:-}" = "remove" ] || [ "${1:-}" = "purge" ]; then
+            if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+              systemctl disable --now v2rayn-tun.service >/dev/null 2>&1 || true
+            fi
+          fi
+          exit 0
+          PRERM_EOF
+          sed -i 's/^          //' "$DEB_REPACK_DIR/DEBIAN/prerm"
+          chmod 0755 "$DEB_REPACK_DIR/DEBIAN/prerm"
+
+          dpkg-deb --root-owner-group --build "$DEB_REPACK_DIR" "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb"
+          rm -rf "$DEB_REPACK_DIR"
+
           dpkg-deb -I "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb"
+          dpkg-deb -c "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb" | grep -E "v2rayn-tun.service|bin/sing_box/sing-box"
           ls -lh "$GITHUB_WORKSPACE/dist/deb/v2rayN-linux-64.deb"
 
       - name: Upload Linux x64 DEB package
@@ -717,7 +826,7 @@ jobs:
             install_epel_from_dir "$ALMA" ||
             { echo "EPEL bootstrap failed"; exit 1; }
 
-          dnf -y install sudo git rpm-build rpmdevtools dnf-plugins-core rsync findutils tar gzip unzip which
+          dnf -y install sudo git rpm-build rpmdevtools dnf-plugins-core rsync findutils tar gzip unzip which python3
 
       - name: Checkout synced commit
         uses: actions/checkout@v7
@@ -739,6 +848,93 @@ jobs:
           sed -i 's/download_nuget_packages || die.*/NUGET_CACHE_DIR="$(mktemp -d)"/' scripts/package-rhel.sh
           sed -i -E "s/^Release:[[:space:]]+1%\{\?dist\}/Release:        1.${RPM_REL_SUFFIX}%{?dist}/" scripts/package-rhel.sh
           grep -Fq "1.${RPM_REL_SUFFIX}%{?dist}" scripts/package-rhel.sh
+
+          # 临时向 RPM spec 注入 v2rayn-tun.service、v2rayn 用户组授权与单份核心 0755 权限（不污染仓库中的 scripts/package-rhel.sh）
+          python3 - <<'PY_EOF'
+          from pathlib import Path
+          p = Path("scripts/package-rhel.sh")
+          s = p.read_text(encoding="utf-8")
+
+          install_anchor = "[ -f %{buildroot}/opt/v2rayN/v2rayN ] && chmod 0755 %{buildroot}/opt/v2rayN/v2rayN || :"
+          install_inject = install_anchor + """
+          for core_bin in %{buildroot}/opt/v2rayN/AmazTool %{buildroot}/opt/v2rayN/bin/sing_box/sing-box %{buildroot}/opt/v2rayN/bin/xray/xray %{buildroot}/opt/v2rayN/bin/mihomo/mihomo; do
+            [ -f "$core_bin" ] && chmod 0755 "$core_bin" || :
+          done
+          install -dm0755 %{buildroot}/usr/lib/systemd/system
+          cat > %{buildroot}/usr/lib/systemd/system/v2rayn-tun.service << 'UNIT_EOF'
+          [Unit]
+          Description=v2rayN Restricted TUN Core Helper Service
+          After=network.target
+
+          [Service]
+          Type=simple
+          ExecStart=/opt/v2rayN/v2rayN --tun-helper-daemon
+          RuntimeDirectory=v2rayn-tun
+          RuntimeDirectoryMode=0755
+          StateDirectory=v2rayn-tun
+          StateDirectoryMode=0750
+          Group=v2rayn
+          Restart=on-failure
+          RestartSec=2
+
+          CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+          AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+          NoNewPrivileges=yes
+
+          ProtectSystem=strict
+          ProtectHome=read-only
+          PrivateTmp=yes
+          ProtectKernelModules=yes
+          ProtectKernelLogs=yes
+          ProtectControlGroups=yes
+          ProtectClock=yes
+          ProtectHostname=yes
+          RestrictSUIDSGID=yes
+          LockPersonality=yes
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT_EOF
+          chmod 0644 %{buildroot}/usr/lib/systemd/system/v2rayn-tun.service"""
+          install_inject = "\n".join(line[10:] if line.startswith("          ") else line for line in install_inject.splitlines())
+          assert install_anchor in s, "RPM install anchor not found"
+          s = s.replace(install_anchor, install_inject, 1)
+
+          post_anchor = "%post\n"
+          post_inject = """%post
+          getent group v2rayn >/dev/null 2>&1 || groupadd -r v2rayn >/dev/null 2>&1 || true
+          for u in "${SUDO_USER:-}" $(id -nu "${PKEXEC_UID:-}" 2>/dev/null || true) $(getent group wheel 2>/dev/null | awk -F: '{print $4}' | tr ',' ' '); do
+            if [ -n "$u" ] && [ "$u" != "root" ] && id "$u" >/dev/null 2>&1; then
+              usermod -aG v2rayn "$u" >/dev/null 2>&1 || true
+            fi
+          done
+          if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable v2rayn-tun.service >/dev/null 2>&1 || true
+            systemctl restart v2rayn-tun.service >/dev/null 2>&1 || true
+          fi
+          """
+          post_inject = "\n".join(line[10:] if line.startswith("          ") else line for line in post_inject.splitlines()) + "\n"
+          assert post_anchor in s, "RPM %post anchor not found"
+          s = s.replace(post_anchor, post_inject, 1)
+
+          files_anchor = "%files\n"
+          files_inject = """%preun
+          if [ "${1:-0}" -eq 0 ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl disable --now v2rayn-tun.service >/dev/null 2>&1 || true
+          fi
+
+          %files
+          /usr/lib/systemd/system/v2rayn-tun.service
+          """
+          files_inject = "\n".join(line[10:] if line.startswith("          ") else line for line in files_inject.splitlines()) + "\n"
+          assert files_anchor in s, "RPM %files anchor not found"
+          s = s.replace(files_anchor, files_inject, 1)
+
+          p.write_text(s, encoding="utf-8")
+          PY_EOF
+          grep -Fq "v2rayn-tun.service" scripts/package-rhel.sh
+
           chmod 755 scripts/package-rhel.sh
           ./scripts/package-rhel.sh --buildfrom 3 --arch x64
 

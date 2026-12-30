@@ -124,4 +124,24 @@ public static class LinuxAutoRedirectTexts
             ? (IsZh ? $"发现最新 Snapshot 构建: {remoteShortSha}" : $"New Snapshot build available: {remoteShortSha}")
             : (IsZh ? $"发现最新 Snapshot 构建: {remoteShortSha}（当前: {localShortSha}）"
                     : $"New Snapshot build available: {remoteShortSha} (current: {localShortSha})");
+
+    public static string TbLinuxTunService =>
+        IsZh ? "受限 TUN 系统服务" : "Restricted TUN Service";
+
+    public static string TbLinuxTunServiceTip =>
+        IsZh ? "通过最小权限 systemd 服务 (CAP_NET_ADMIN + 只读沙箱) 免密无人值守拉起 TUN，无需保存明文 sudo 密码"
+             : "Run TUN unattended via capability-bounded systemd service (CAP_NET_ADMIN + read-only sandbox) without storing plaintext sudo password";
+
+    public static string BtnInstallOrRepairTunService =>
+        IsZh ? "安装 / 修复服务" : "Install / Repair Service";
+
+    public static string MsgLinuxTunServiceReady =>
+        IsZh ? "已就绪 (免密无人值守已激活)" : "Ready (Unattended passwordless TUN active)";
+
+    public static string MsgLinuxTunServiceNotReady =>
+        IsZh ? "未就绪 (点击安装/修复)" : "Not ready (Click Install / Repair)";
+
+    public static string MsgLinuxTunServiceInstalledOk =>
+        IsZh ? "v2rayn-tun 受限系统服务已就绪，今后开机和重启均可免密自动启用 TUN。"
+             : "v2rayn-tun restricted system service is ready for unattended TUN startup.";
 }

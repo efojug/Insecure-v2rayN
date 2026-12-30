@@ -403,6 +403,20 @@ public partial class StatusBarViewModel : MyReactiveObject
                 await AppManager.Instance.RebootAsAdmin();
                 return;
             }
+            else if (Utils.IsLinux())
+            {
+                var (installedOk, errMsg) = await LinuxTunServiceManager.InstallOrRepairServiceViaPkexecAsync();
+                if (!installedOk || !AllowEnableTun())
+                {
+                    _config.TunModeItem.EnableTun = false;
+                    EnableTun = false;
+                    if (!string.IsNullOrWhiteSpace(errMsg))
+                    {
+                        NoticeManager.Instance.Enqueue(errMsg);
+                    }
+                    return;
+                }
+            }
             else
             {
                 var password = await PasswordInputInteraction.HandleSafe(RxVoid.Default);
@@ -426,7 +440,7 @@ public partial class StatusBarViewModel : MyReactiveObject
         }
         else if (Utils.IsLinux())
         {
-            return AppManager.Instance.LinuxSudoPwd.IsNotEmpty();
+            return Environment.IsPrivilegedProcess || LinuxTunServiceManager.IsTunServiceReady();
         }
         else if (Utils.IsMacOS())
         {

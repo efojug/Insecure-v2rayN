@@ -38,9 +38,15 @@ public sealed partial class CoreInfoManager
     {
         var fileName = string.Empty;
         msg = string.Empty;
-        foreach (var name in coreInfo?.CoreExes)
+        var usePackagedRootBin = Utils.IsLinux() && Utils.IsPackagedInstall();
+        var coreSubDir = coreInfo?.CoreType.ToString().ToLowerInvariant() ?? string.Empty;
+
+        foreach (var name in coreInfo?.CoreExes ?? [])
         {
-            var vName = Utils.GetBinPath(Utils.GetExeName(name), coreInfo.CoreType.ToString());
+            var exeName = Utils.GetExeName(name);
+            var vName = usePackagedRootBin
+                ? Path.Combine(Utils.GetBaseDirectory("bin"), coreSubDir, exeName)
+                : Utils.GetBinPath(exeName, coreInfo!.CoreType.ToString());
             if (File.Exists(vName))
             {
                 fileName = vName;
@@ -49,7 +55,10 @@ public sealed partial class CoreInfoManager
         }
         if (fileName.IsNullOrEmpty())
         {
-            msg = string.Format(ResUI.NotFoundCore, Utils.GetBinPath("", coreInfo?.CoreType.ToString()), coreInfo?.CoreExes?.LastOrDefault(), coreInfo?.Url);
+            var expectedDir = usePackagedRootBin
+                ? Path.Combine(Utils.GetBaseDirectory("bin"), coreSubDir)
+                : Utils.GetBinPath("", coreInfo?.CoreType.ToString());
+            msg = string.Format(ResUI.NotFoundCore, expectedDir, coreInfo?.CoreExes?.LastOrDefault(), coreInfo?.Url);
             Logging.SaveLog(msg);
         }
         return fileName;

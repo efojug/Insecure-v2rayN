@@ -1,3 +1,4 @@
+using ServiceLib.Services;
 using v2rayN.Desktop.Common;
 using v2rayN.Desktop.Manager;
 
@@ -14,6 +15,12 @@ internal class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (OperatingSystem.IsLinux() && args.Length > 0 && args[0] == LinuxTunServiceManager.DaemonCliFlag)
+        {
+            Environment.ExitCode = LinuxTunServiceManager.RunDaemonMainAsync(args).GetAwaiter().GetResult();
+            return;
+        }
+
         try
         {
             if (OnStartup(args) == false)

@@ -420,88 +420,11 @@ public partial class CheckUpdateViewModel : MyReactiveObject
                 ? "export DEBIAN_FRONTEND=noninteractive; dpkg -i \"$1\" || apt-get install -f -y"
                 : "rpm -Uvh --replacepkgs \"$1\"";
 
-            BufferedCommandResult? installResult = null;
-
-            if (Environment.IsPrivilegedProcess)
+            var (installOk, installErr) = await LinuxTunServiceManager.RunElevatedBashScriptAsync(installCmd, [stagingPkgPath]);
+            if (!installOk)
             {
-                installResult = await Cli.Wrap(Global.LinuxBash)
-                    .WithArguments(["-c", installCmd, "_", stagingPkgPath])
-                    .WithValidation(CommandResultValidation.None)
-                    .ExecuteBufferedAsync();
-            }
-            else
-            {
-                if (!AppManager.Instance.LinuxSudoPwd.IsNullOrEmpty())
-                {
-                    try
-                    {
-                        installResult = await Cli.Wrap("sudo")
-                            .WithArguments(["-S", "-p", "", Global.LinuxBash, "-c", installCmd, "_", stagingPkgPath])
-                            .WithStandardInputPipe(PipeSource.FromString(AppManager.Instance.LinuxSudoPwd + "\n"))
-                            .WithValidation(CommandResultValidation.None)
-                            .ExecuteBufferedAsync();
-                    }
-                    catch
-                    {
-                        installResult = null;
-                    }
-                }
-
-                if (installResult is not { ExitCode: 0 })
-                {
-                    try
-                    {
-                        installResult = await Cli.Wrap("pkexec")
-                            .WithArguments([Global.LinuxBash, "-c", installCmd, "_", stagingPkgPath])
-                            .WithValidation(CommandResultValidation.None)
-                            .ExecuteBufferedAsync();
-                    }
-                    catch
-                    {
-                        installResult = null;
-                    }
-
-                    // Fallback to interactive terminal sudo if no Polkit GUI agent is available (126 = user cancelled)
-                    if (installResult is null || (installResult.ExitCode is not 0 and not 126
-                        && (installResult.StandardError.Contains("authentication agent", StringComparison.OrdinalIgnoreCase)
-                            || installResult.StandardError.Contains("Error getting authority", StringComparison.OrdinalIgnoreCase))))
-                    {
-                        var termScript =
-                            "status_file=\"$2\"; " +
-                            "for term in x-terminal-emulator gnome-terminal konsole xfce4-terminal mate-terminal kitty alacritty xterm; do " +
-                            "  if command -v \"$term\" >/dev/null 2>&1; then " +
-                            "    \"$term\" -e /bin/bash -c 'sudo /bin/bash -c \"$1\" _ \"$2\"; echo $? > \"$3\"' _ \"$3\" \"$1\" \"$status_file\" && break; " +
-                            "  fi; " +
-                            "done";
-                        var statusFile = Path.Combine(Path.GetTempPath(), $"v2rayN-upg-rc-{Utils.GetGuid(false)}");
-                        try
-                        {
-                            await Cli.Wrap(Global.LinuxBash)
-                                .WithArguments(["-c", termScript, "_", stagingPkgPath, statusFile, installCmd])
-                                .WithValidation(CommandResultValidation.None)
-                                .ExecuteBufferedAsync();
-                            if (File.Exists(statusFile) && int.TryParse((await File.ReadAllTextAsync(statusFile)).Trim(), out var rc))
-                            {
-                                installResult = new BufferedCommandResult(rc, DateTimeOffset.Now, DateTimeOffset.Now, string.Empty, string.Empty);
-                            }
-                        }
-                        finally
-                        {
-                            try { if (File.Exists(statusFile)) File.Delete(statusFile); } catch { }
-                        }
-                    }
-                }
-            }
-
-            if (installResult is not { ExitCode: 0 })
-            {
-                var errDetail = string.IsNullOrWhiteSpace(installResult?.StandardError)
-                    ? installResult?.StandardOutput
-                    : installResult?.StandardError;
-                var msg = string.IsNullOrWhiteSpace(errDetail)
-                    ? $"ExitCode={installResult?.ExitCode ?? -1}"
-                    : errDetail.Trim();
-                Logging.SaveLog($"Linux package upgrade failed ({installResult?.ExitCode}): {msg}");
+                var msg = string.IsNullOrWhiteSpace(installErr) ? "Package upgrade cancelled or failed" : installErr.Trim();
+                Logging.SaveLog($"Linux package upgrade failed: {msg}");
                 await UpdateView(_v2rayN, msg);
                 return false;
             }
@@ -565,36 +488,77 @@ public partial class CheckUpdateViewModel : MyReactiveObject
             }
 
             var coreTypeStr = item.CoreType?.ToString() ?? "";
-            var toPath = Utils.GetBinPath("", coreTypeStr);
+            var syncProtectedRootCore = Utils.IsLinux() && item.CoreType.HasValue
+                && (Utils.IsPackagedInstall() || LinuxTunServiceManager.IsPortableServiceInstalled());
 
-            if (fileName.Contains(".tar.gz"))
+            var extractDir = syncProtectedRootCore
+                ? Path.Combine(Path.GetTempPath(), $"v2rayN-core-upd-{Utils.GetGuid(false)}")
+                : Utils.GetBinPath("", coreTypeStr);
+            Directory.CreateDirectory(extractDir);
+
+            try
             {
-                FileUtils.DecompressTarFile(fileName, toPath);
-                var dir = new DirectoryInfo(toPath);
-                if (dir.Exists)
+                if (fileName.Contains(".tar.gz"))
                 {
-                    foreach (var subDir in dir.GetDirectories())
+                    FileUtils.DecompressTarFile(fileName, extractDir);
+                    var dir = new DirectoryInfo(extractDir);
+                    if (dir.Exists)
                     {
-                        FileUtils.CopyDirectory(subDir.FullName, toPath, false, true);
-                        subDir.Delete(true);
+                        foreach (var subDir in dir.GetDirectories())
+                        {
+                            FileUtils.CopyDirectory(subDir.FullName, extractDir, false, true);
+                            subDir.Delete(true);
+                        }
+                    }
+                }
+                else if (fileName.Contains(".gz"))
+                {
+                    FileUtils.DecompressFile(fileName, extractDir, coreTypeStr);
+                }
+                else
+                {
+                    FileUtils.ZipExtractToFile(fileName, extractDir, "geo");
+                }
+
+                if (syncProtectedRootCore)
+                {
+                    var (rootSyncOk, rootSyncErr) = await LinuxTunServiceManager.InstallUpdatedCoreBinaryViaPkexecAsync(
+                        item.CoreType!.Value,
+                        extractDir);
+                    if (!rootSyncOk)
+                    {
+                        await UpdateView(item.CoreType, rootSyncErr ?? ResUI.FailedToRunCore);
+                        continue;
+                    }
+
+                    var userCoreDir = Utils.GetBinPath("", coreTypeStr);
+                    if (Utils.IsPackagedInstall())
+                    {
+                        if (Directory.Exists(userCoreDir))
+                        {
+                            try { Directory.Delete(userCoreDir, recursive: true); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        FileUtils.CopyDirectory(extractDir, userCoreDir, false, true);
+                        await Utils.SetLinuxChmod(Path.Combine(userCoreDir, coreTypeStr.ToLower()));
+                    }
+                }
+                else if (Utils.IsNonWindows())
+                {
+                    var filesList = new DirectoryInfo(extractDir).GetFiles().Select(u => u.FullName).ToList();
+                    foreach (var file in filesList)
+                    {
+                        await Utils.SetLinuxChmod(Path.Combine(extractDir, coreTypeStr.ToLower()));
                     }
                 }
             }
-            else if (fileName.Contains(".gz"))
+            finally
             {
-                FileUtils.DecompressFile(fileName, toPath, coreTypeStr);
-            }
-            else
-            {
-                FileUtils.ZipExtractToFile(fileName, toPath, "geo");
-            }
-
-            if (Utils.IsNonWindows())
-            {
-                var filesList = new DirectoryInfo(toPath).GetFiles().Select(u => u.FullName).ToList();
-                foreach (var file in filesList)
+                if (syncProtectedRootCore && Directory.Exists(extractDir))
                 {
-                    await Utils.SetLinuxChmod(Path.Combine(toPath, coreTypeStr.ToLower()));
+                    try { Directory.Delete(extractDir, recursive: true); } catch { }
                 }
             }
 
