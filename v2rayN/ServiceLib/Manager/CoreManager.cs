@@ -15,11 +15,18 @@ public class CoreManager
     [SupportedOSPlatform("windows")]
     private WindowsJobService? _processJob;
 
+    private readonly object _lifecycleSync = new();
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private CancellationTokenSource? _activeLoadCts;
+    private long _stopGeneration;
+
     private ProcessService? _processService;
     private ProcessService? _processPreService;
     private LinuxTunInstanceRecord? _activeLinuxTunInstance;
     private CoreConfigContext? _activeMainContext;
     private CoreConfigContext? _activePreContext;
+    private CoreConfigContext? _lastRollbackMainContext;
+    private CoreConfigContext? _lastRollbackPreContext;
     private bool _linuxSudo = false;
     private Func<bool, string, Task>? _updateFunc;
     private const string _tag = "CoreHandler";
@@ -83,6 +90,20 @@ public class CoreManager
             return false;
         }
 
+        var entryStopGen = Interlocked.Read(ref _stopGeneration);
+        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        using var loadCts = new CancellationTokenSource();
+        lock (_lifecycleSync)
+        {
+            if (Interlocked.Read(ref _stopGeneration) != entryStopGen)
+            {
+                _lifecycleGate.Release();
+                return false;
+            }
+            _activeLoadCts = loadCts;
+        }
+
+        var loadToken = loadCts.Token;
         var node = mainContext.Node;
         var binConfigDir = Utils.GetBinConfigPath();
         Directory.CreateDirectory(binConfigDir);
@@ -98,6 +119,10 @@ public class CoreManager
         {
             // 1. Generate and preflight-check candidate config(s) BEFORE stopping the currently running core!
             var result = await CoreConfigHandler.GenerateClientConfig(mainContext, stagingMainPath);
+            if (IsStopRequested(entryStopGen, loadToken))
+            {
+                return false;
+            }
             if (result.Success != true || !File.Exists(stagingMainPath))
             {
                 await UpdateFunc(true, result.Msg ?? ResUI.FailedGenDefaultConfiguration);
@@ -116,7 +141,14 @@ public class CoreManager
                 }
             }
 
-            var (mainCheckOk, mainCheckErr) = await PreflightCheckCandidateConfigAsync(mainContext.RunCoreType, stagingMainPath);
+            var (mainCheckOk, mainCheckErr) = await PreflightCheckCandidateConfigAsync(
+                mainContext.RunCoreType,
+                stagingMainPath,
+                cancellationToken: loadToken);
+            if (IsStopRequested(entryStopGen, loadToken))
+            {
+                return false;
+            }
             if (!mainCheckOk)
             {
                 await UpdateFunc(true, mainCheckErr ?? ResUI.FailedGenDefaultConfiguration);
@@ -126,6 +158,10 @@ public class CoreManager
             if (preContext is not null && stagingPrePath is not null)
             {
                 var preResult = await CoreConfigHandler.GenerateClientConfig(preContext, stagingPrePath);
+                if (IsStopRequested(entryStopGen, loadToken))
+                {
+                    return false;
+                }
                 if (preResult.Success != true || !File.Exists(stagingPrePath))
                 {
                     await UpdateFunc(true, preResult.Msg ?? ResUI.FailedGenDefaultConfiguration);
@@ -135,7 +171,14 @@ public class CoreManager
                 TryRestrictUnixCandidatePermissions(stagingPrePath);
 
                 var preCoreType = preContext.Node?.CoreType ?? ECoreType.sing_box;
-                var (preCheckOk, preCheckErr) = await PreflightCheckCandidateConfigAsync(preCoreType, stagingPrePath);
+                var (preCheckOk, preCheckErr) = await PreflightCheckCandidateConfigAsync(
+                    preCoreType,
+                    stagingPrePath,
+                    cancellationToken: loadToken);
+                if (IsStopRequested(entryStopGen, loadToken))
+                {
+                    return false;
+                }
                 if (!preCheckOk)
                 {
                     await UpdateFunc(true, preCheckErr ?? ResUI.FailedGenDefaultConfiguration);
@@ -143,7 +186,11 @@ public class CoreManager
                 }
             }
 
-            // 2. Re-verify staged candidate file(s) still exist right before stopping the active instance.
+            // 2. Re-verify staged candidate file(s) still exist and no explicit stop arrived right before tearing down active instance.
+            if (IsStopRequested(entryStopGen, loadToken))
+            {
+                return false;
+            }
             if (!File.Exists(stagingMainPath) || (stagingPrePath is not null && !File.Exists(stagingPrePath)))
             {
                 await UpdateFunc(true, ResUI.FailedReadConfiguration);
@@ -164,10 +211,27 @@ public class CoreManager
             await UpdateFunc(false, $"{node.GetSummary()}");
             await UpdateFunc(false, $"{Utils.GetRuntimeInfo()}");
             await UpdateFunc(false, string.Format(ResUI.StartService, DateTime.Now.ToString("yyyy/MM/dd HH:mm:ss")));
-            await CoreStop();
-            await Task.Delay(100);
+            await StopActiveCoreInternalAsync(clearRollbackHistory: false);
 
-            // 4. Unified switchover + startup + readiness window: any exception or delayed exit triggers rollback.
+            try
+            {
+                await Task.Delay(100, loadToken);
+            }
+            catch (OperationCanceledException) when (IsStopRequested(entryStopGen, loadToken))
+            {
+                await CleanupFailedCandidateProcessesAsync();
+                return false;
+            }
+
+            if (IsStopRequested(entryStopGen, loadToken))
+            {
+                await CleanupFailedCandidateProcessesAsync();
+                return false;
+            }
+
+            // 4. Unified switchover + startup + readiness window:
+            //    - Explicit CoreStop() cancels immediately without rolling back or restarting old core.
+            //    - Genuine startup error / delayed crash triggers rollback to previous working instance.
             var switchedAndReady = false;
             string? switchoverError = null;
             try
@@ -180,35 +244,47 @@ public class CoreManager
 
                 if (Utils.IsWindows() && (mainContext.IsTunEnabled || preContext?.IsTunEnabled == true))
                 {
-                    await Task.Delay(100);
+                    await Task.Delay(100, loadToken);
                     await WindowsUtils.RemoveTunDevice();
                 }
 
-                if (await CoreStart(mainContext)
-                    && await WaitForCoreStartupReadinessAsync(_processService, StartupStabilityWindow))
+                if (await CoreStart(mainContext, loadToken)
+                    && await WaitForCoreStartupReadinessAsync(_processService, StartupStabilityWindow, loadToken))
                 {
-                    await WaitForProxyPort(preContext);
-                    if (_processService is { HasExited: false }
-                        && await CoreStartPreService(preContext, configAlreadyStaged: true)
-                        && (preContext is null || await WaitForCoreStartupReadinessAsync(_processPreService, TimeSpan.FromMilliseconds(300))))
+                    await WaitForProxyPort(preContext, loadToken);
+                    if (!IsStopRequested(entryStopGen, loadToken)
+                        && _processService is { HasExited: false }
+                        && await CoreStartPreService(preContext, configAlreadyStaged: true, cancellationToken: loadToken)
+                        && (preContext is null || await WaitForCoreStartupReadinessAsync(_processPreService, TimeSpan.FromMilliseconds(300), loadToken)))
                     {
                         switchedAndReady = true;
                     }
-                    else
+                    else if (!IsStopRequested(entryStopGen, loadToken))
                     {
                         switchoverError = ResUI.FailedToRunCore;
                     }
                 }
-                else
+                else if (!IsStopRequested(entryStopGen, loadToken))
                 {
                     switchoverError = ResUI.FailedToRunCore;
                 }
+            }
+            catch (OperationCanceledException) when (IsStopRequested(entryStopGen, loadToken))
+            {
+                switchedAndReady = false;
             }
             catch (Exception ex)
             {
                 Logging.SaveLog(_tag, ex);
                 switchoverError = ex.Message;
                 switchedAndReady = false;
+            }
+
+            // If user explicitly called CoreStop() during startup/readiness, tear down immediately without rolling back!
+            if (IsStopRequested(entryStopGen, loadToken))
+            {
+                await CleanupFailedCandidateProcessesAsync();
+                return false;
             }
 
             if (!switchedAndReady)
@@ -224,10 +300,20 @@ public class CoreManager
                     previousMainConfigBytes,
                     previousPreConfigBytes,
                     targetMainPath,
-                    targetPrePath);
+                    targetPrePath,
+                    entryStopGen,
+                    loadToken);
                 return false;
             }
 
+            if (IsStopRequested(entryStopGen, loadToken))
+            {
+                await CleanupFailedCandidateProcessesAsync();
+                return false;
+            }
+
+            _lastRollbackMainContext = previousMainContext;
+            _lastRollbackPreContext = previousPreContext;
             _activeMainContext = mainContext;
             _activePreContext = preContext;
             AppManager.Instance.RunningCoreType = preContext?.RunCoreType ?? mainContext.RunCoreType;
@@ -238,6 +324,16 @@ public class CoreManager
             {
                 await LinuxBridgeNotifier.NotifyCandidateStartedAsync(candidateTunInstance);
             }
+
+            // 5. Post-commit snapshot housekeeping: prune >24h unreferenced rule-set copies only AFTER successful switchover,
+            //    always retaining active instance, rollback instance, uncommitted live candidates, and on-disk config references.
+            var snapshotStoreDir = mainContext.LinuxTunOptions?.LocalSrssDir is { Length: > 0 } overrideDir
+                ? Path.Combine(overrideDir, ".verified-rulesets")
+                : Utils.GetBinConfigPath("verified-rulesets");
+            LinuxTunValidator.PruneStaleRuleSetSnapshotsAfterCommit(
+                snapshotStoreDir,
+                [_activeMainContext, _activePreContext, _lastRollbackMainContext, _lastRollbackPreContext],
+                [targetMainPath, targetPrePath]);
 
             if (_processService is { HasExited: false })
             {
@@ -253,6 +349,15 @@ public class CoreManager
             {
                 TryDeleteFileQuietly(stagingPrePath);
             }
+
+            lock (_lifecycleSync)
+            {
+                if (ReferenceEquals(_activeLoadCts, loadCts))
+                {
+                    _activeLoadCts = null;
+                }
+            }
+            _lifecycleGate.Release();
         }
     }
 
@@ -299,10 +404,52 @@ public class CoreManager
 
     public async Task CoreStop()
     {
+        CancellationTokenSource? ctsToCancel;
+        lock (_lifecycleSync)
+        {
+            Interlocked.Increment(ref _stopGeneration);
+            ctsToCancel = _activeLoadCts;
+        }
+
+        try
+        {
+            ctsToCancel?.Cancel();
+        }
+        catch
+        {
+            // Ignore if already disposed
+        }
+
+        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await StopActiveCoreInternalAsync(clearRollbackHistory: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+    }
+
+    #region Private
+
+    private bool IsStopRequested(long expectedGeneration, CancellationToken token)
+    {
+        return token.IsCancellationRequested || Interlocked.Read(ref _stopGeneration) != expectedGeneration;
+    }
+
+    private async Task StopActiveCoreInternalAsync(bool clearRollbackHistory)
+    {
         try
         {
             _activeMainContext = null;
             _activePreContext = null;
+            if (clearRollbackHistory)
+            {
+                _lastRollbackMainContext = null;
+                _lastRollbackPreContext = null;
+            }
+
             var previousTunInstance = Interlocked.Exchange(ref _activeLinuxTunInstance, null);
             if (previousTunInstance is not null)
             {
@@ -335,19 +482,23 @@ public class CoreManager
         }
     }
 
-    #region Private
-
-    private async Task<bool> CoreStart(CoreConfigContext context)
+    private async Task<bool> CoreStart(CoreConfigContext context, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var node = context.Node;
         var coreType = context.RunCoreType;
         var coreInfo = CoreInfoManager.Instance.GetCoreInfo(coreType);
 
         var displayLog = node.ConfigType != EConfigType.Custom || node.DisplayLog;
-        var proc = await RunProcess(coreInfo, Global.CoreConfigFileName, displayLog, true, context.IsTunEnabled);
+        var proc = await RunProcess(coreInfo, Global.CoreConfigFileName, displayLog, true, context.IsTunEnabled, cancellationToken);
         if (proc is null)
         {
             return false;
+        }
+        if (cancellationToken.IsCancellationRequested)
+        {
+            try { await proc.StopAsync(); proc.Dispose(); } catch { }
+            cancellationToken.ThrowIfCancellationRequested();
         }
         _processService = proc;
         return true;
@@ -358,7 +509,8 @@ public class CoreManager
         string candidateConfigPath,
         string? singboxExeOverride = null,
         string? workingDirectoryOverride = null,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
     {
         if (coreType != ECoreType.sing_box)
         {
@@ -388,7 +540,8 @@ public class CoreManager
         var workDir = workingDirectoryOverride ?? Utils.GetBinConfigPath();
         Directory.CreateDirectory(workDir);
 
-        using var cts = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(8));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(timeout ?? TimeSpan.FromSeconds(8));
         try
         {
             var checkResult = await Cli.Wrap(exePath)
@@ -411,6 +564,10 @@ public class CoreManager
                 : rawErr.Trim();
             return (false, LinuxAutoRedirectTexts.MsgSingboxConfigCheckFailed(detail));
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return (false, null);
+        }
         catch (OperationCanceledException)
         {
             return (false, LinuxAutoRedirectTexts.MsgSingboxConfigCheckFailed("sing-box check timed out"));
@@ -421,21 +578,25 @@ public class CoreManager
         }
     }
 
-    private static async Task<bool> WaitForCoreStartupReadinessAsync(ProcessService? proc, TimeSpan stabilityWindow)
+    private static async Task<bool> WaitForCoreStartupReadinessAsync(
+        ProcessService? proc,
+        TimeSpan stabilityWindow,
+        CancellationToken cancellationToken = default)
     {
-        if (proc is null || proc.HasExited)
+        if (proc is null || proc.HasExited || cancellationToken.IsCancellationRequested)
         {
             return false;
         }
 
         if (stabilityWindow <= TimeSpan.Zero)
         {
-            return !proc.HasExited;
+            return !proc.HasExited && !cancellationToken.IsCancellationRequested;
         }
 
         var sw = Stopwatch.StartNew();
         while (sw.Elapsed < stabilityWindow)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (proc.HasExited)
             {
                 return false;
@@ -443,10 +604,10 @@ public class CoreManager
 
             var remaining = stabilityWindow - sw.Elapsed;
             var slice = remaining < TimeSpan.FromMilliseconds(40) ? remaining : TimeSpan.FromMilliseconds(40);
-            await Task.Delay(slice).ConfigureAwait(false);
+            await Task.Delay(slice, cancellationToken).ConfigureAwait(false);
         }
 
-        return !proc.HasExited;
+        return !proc.HasExited && !cancellationToken.IsCancellationRequested;
     }
 
     private async Task CleanupFailedCandidateProcessesAsync()
@@ -485,32 +646,41 @@ public class CoreManager
         byte[]? previousMainConfigBytes,
         byte[]? previousPreConfigBytes,
         string targetMainPath,
-        string targetPrePath)
+        string targetPrePath,
+        long expectedStopGen,
+        CancellationToken cancellationToken)
     {
-        if (previousMainContext is null || previousMainConfigBytes is null)
+        if (previousMainContext is null || previousMainConfigBytes is null || IsStopRequested(expectedStopGen, cancellationToken))
         {
             return;
         }
 
         try
         {
-            await File.WriteAllBytesAsync(targetMainPath, previousMainConfigBytes);
+            await File.WriteAllBytesAsync(targetMainPath, previousMainConfigBytes, cancellationToken);
             if (previousPreContext is not null && previousPreConfigBytes is not null)
             {
-                await File.WriteAllBytesAsync(targetPrePath, previousPreConfigBytes);
+                await File.WriteAllBytesAsync(targetPrePath, previousPreConfigBytes, cancellationToken);
             }
 
-            if (await CoreStart(previousMainContext)
-                && await WaitForCoreStartupReadinessAsync(_processService, TimeSpan.FromMilliseconds(250)))
+            if (await CoreStart(previousMainContext, cancellationToken)
+                && await WaitForCoreStartupReadinessAsync(_processService, TimeSpan.FromMilliseconds(250), cancellationToken))
             {
                 if (previousPreContext is not null)
                 {
-                    await WaitForProxyPort(previousPreContext);
-                    if (!await CoreStartPreService(previousPreContext, configAlreadyStaged: previousPreConfigBytes is not null))
+                    await WaitForProxyPort(previousPreContext, cancellationToken);
+                    if (IsStopRequested(expectedStopGen, cancellationToken)
+                        || !await CoreStartPreService(previousPreContext, configAlreadyStaged: previousPreConfigBytes is not null, cancellationToken))
                     {
                         await CleanupFailedCandidateProcessesAsync();
                         return;
                     }
+                }
+
+                if (IsStopRequested(expectedStopGen, cancellationToken))
+                {
+                    await CleanupFailedCandidateProcessesAsync();
+                    return;
                 }
 
                 _activeMainContext = previousMainContext;
@@ -528,9 +698,14 @@ public class CoreManager
                 await CleanupFailedCandidateProcessesAsync();
             }
         }
+        catch (OperationCanceledException) when (IsStopRequested(expectedStopGen, cancellationToken))
+        {
+            await CleanupFailedCandidateProcessesAsync();
+        }
         catch (Exception ex)
         {
             Logging.SaveLog(_tag, ex);
+            await CleanupFailedCandidateProcessesAsync();
         }
     }
 
@@ -566,13 +741,17 @@ public class CoreManager
         }
     }
 
-    private async Task<bool> CoreStartPreService(CoreConfigContext? preContext, bool configAlreadyStaged = false)
+    private async Task<bool> CoreStartPreService(
+        CoreConfigContext? preContext,
+        bool configAlreadyStaged = false,
+        CancellationToken cancellationToken = default)
     {
         if (preContext is null)
         {
             return true;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (_processService is not { HasExited: false })
         {
             await UpdateFunc(true, ResUI.FailedToRunCore);
@@ -594,10 +773,16 @@ public class CoreManager
         }
 
         var coreInfo = CoreInfoManager.Instance.GetCoreInfo(preCoreType);
-        var proc = await RunProcess(coreInfo, Global.CorePreConfigFileName, true, true, preContext.IsTunEnabled);
+        var proc = await RunProcess(coreInfo, Global.CorePreConfigFileName, true, true, preContext.IsTunEnabled, cancellationToken);
         if (proc is null)
         {
             return false;
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            try { await proc.StopAsync(); proc.Dispose(); } catch { }
+            cancellationToken.ThrowIfCancellationRequested();
         }
 
         _processPreService = proc;
@@ -609,7 +794,7 @@ public class CoreManager
         await _updateFunc?.Invoke(notify, msg);
     }
 
-    private static async Task WaitForProxyPort(CoreConfigContext? preContext)
+    private static async Task WaitForProxyPort(CoreConfigContext? preContext, CancellationToken cancellationToken = default)
     {
         if (preContext is null)
         {
@@ -620,7 +805,8 @@ public class CoreManager
             return;
         }
 
-        using var rootCts = new CancellationTokenSource(Global.LocalFetch);
+        using var timeoutCts = new CancellationTokenSource(Global.LocalFetch);
+        using var rootCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken);
         var rootToken = rootCts.Token;
 
         var port = preContext.Node.Port;
@@ -651,6 +837,10 @@ public class CoreManager
             }
             catch (OperationCanceledException)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
                 if (!rootToken.IsCancellationRequested)
                 {
                     continue;
@@ -667,6 +857,10 @@ public class CoreManager
                 }
                 catch (OperationCanceledException)
                 {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
                     Logging.SaveLog($"WaitForProxyPort Timeout waiting for proxy port {port} to be ready.");
                     return;
                 }
@@ -695,8 +889,15 @@ public class CoreManager
             && isNonWindows;
     }
 
-    private async Task<ProcessService?> RunProcess(CoreInfo? coreInfo, string configPath, bool displayLog, bool mayNeedSudo, bool isTunLaunch = false)
+    private async Task<ProcessService?> RunProcess(
+        CoreInfo? coreInfo,
+        string configPath,
+        bool displayLog,
+        bool mayNeedSudo,
+        bool isTunLaunch = false,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var fileName = CoreInfoManager.Instance.GetCoreExecFile(coreInfo, out var msg);
         if (fileName.IsNullOrEmpty())
         {
@@ -712,10 +913,21 @@ public class CoreManager
                 await CoreAdminManager.Instance.Init(_config, _updateFunc);
                 var sudoProc = await CoreAdminManager.Instance.RunProcessAsLinuxSudo(fileName, coreInfo, configPath);
                 _linuxSudo = sudoProc is not null;
+                if (cancellationToken.IsCancellationRequested && sudoProc is not null)
+                {
+                    await CoreAdminManager.Instance.KillProcessAsLinuxSudo();
+                    _linuxSudo = false;
+                    try { await sudoProc.StopAsync(); sudoProc.Dispose(); } catch { }
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
                 return sudoProc;
             }
 
-            return await RunProcessNormal(fileName, coreInfo, configPath, displayLog);
+            return await RunProcessNormal(fileName, coreInfo, configPath, displayLog, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -725,7 +937,12 @@ public class CoreManager
         }
     }
 
-    private async Task<ProcessService?> RunProcessNormal(string fileName, CoreInfo? coreInfo, string configPath, bool displayLog)
+    private async Task<ProcessService?> RunProcessNormal(
+        string fileName,
+        CoreInfo? coreInfo,
+        string configPath,
+        bool displayLog,
+        CancellationToken cancellationToken = default)
     {
         var environmentVars = new Dictionary<string, string>();
         foreach (var kv in coreInfo.Environment)
@@ -743,17 +960,26 @@ public class CoreManager
             updateFunc: _updateFunc
         );
 
-        await procService.StartAsync();
-
-        await Task.Delay(100);
-
-        if (procService is null or { HasExited: true })
+        try
         {
-            throw new Exception(ResUI.FailedToRunCore);
-        }
-        AddProcessJob(procService.Handle);
+            cancellationToken.ThrowIfCancellationRequested();
+            await procService.StartAsync();
+            await Task.Delay(100, cancellationToken);
 
-        return procService;
+            if (procService is null or { HasExited: true })
+            {
+                throw new Exception(ResUI.FailedToRunCore);
+            }
+            AddProcessJob(procService.Handle);
+
+            return procService;
+        }
+        catch
+        {
+            try { await procService.StopAsync(); } catch { }
+            try { procService.Dispose(); } catch { }
+            throw;
+        }
     }
 
     private void AddProcessJob(nint processHandle)

@@ -160,6 +160,39 @@ public class CoreManagerRollbackTests
             await (pidAfterVanishRollback != pidBeforeVanish).Should().BeTrue();
             var restoredAfterVanishJson = await File.ReadAllTextAsync(Utils.GetBinConfigPath(Global.CoreConfigFileName));
             await restoredAfterVanishJson.Should().Contain(sboxNodeA.Address);
+
+            // 6. Calling CoreStop() 25ms after new core spawns -> new core must be terminated (not kept running), and old core must NOT roll back!
+            var pidBeforeStop25 = pidAfterVanishRollback;
+            await File.WriteAllTextAsync(modeFile, "ok");
+            var sboxNodeF = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "node-f", "stop-at-25ms");
+            var ctxF = CoreConfigTestFactory.CreateContext(config, sboxNodeF, ECoreType.sing_box) with { IsLinux = true, IsWindows = false };
+            var load25Task = CoreManager.Instance.LoadCore(ctxF, preContext: null);
+            var spawnedPid25 = await WaitForNewPidAsync(pidFile, pidBeforeStop25, TimeSpan.FromSeconds(3));
+            await Task.Delay(25);
+            await CoreManager.Instance.CoreStop();
+            var load25Result = await load25Task;
+            await load25Result.Should().BeFalse();
+            await IsUnixProcessAlive(spawnedPid25).Should().BeFalse().Because("new core spawned 25ms before CoreStop() must not remain running");
+            var finalRecordedPid25 = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+            await IsUnixProcessAlive(finalRecordedPid25).Should().BeFalse().Because("no rollback process may be alive after explicit CoreStop() at 25ms");
+
+            // 7. Calling CoreStop() 240ms after new core spawns -> must NOT trigger rollback or restart old core!
+            var restartedA = await CoreManager.Instance.LoadCore(ctxANoTun, preContext: null);
+            await restartedA.Should().BeTrue();
+            var pidBeforeStop240 = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+
+            var sboxNodeG = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "node-g", "stop-at-240ms");
+            var ctxG = CoreConfigTestFactory.CreateContext(config, sboxNodeG, ECoreType.sing_box) with { IsLinux = true, IsWindows = false };
+            var load240Task = CoreManager.Instance.LoadCore(ctxG, preContext: null);
+            var spawnedPid240 = await WaitForNewPidAsync(pidFile, pidBeforeStop240, TimeSpan.FromSeconds(3));
+            await Task.Delay(240);
+            await CoreManager.Instance.CoreStop();
+            var load240Result = await load240Task;
+            await load240Result.Should().BeFalse();
+            await IsUnixProcessAlive(spawnedPid240).Should().BeFalse().Because("candidate core stopped at 240ms must be dead");
+            var finalRecordedPid240 = int.Parse((await File.ReadAllTextAsync(pidFile)).Trim());
+            await finalRecordedPid240.Should().BeEqualTo(spawnedPid240).Because("explicit CoreStop() at 240ms must not spawn a rollback core");
+            await IsUnixProcessAlive(finalRecordedPid240).Should().BeFalse();
         }
         finally
         {
@@ -169,6 +202,35 @@ public class CoreManagerRollbackTests
             try { if (File.Exists(modeFile)) File.Delete(modeFile); } catch { }
             try { if (File.Exists(pidFile)) File.Delete(pidFile); } catch { }
             try { if (File.Exists(socketPath)) File.Delete(socketPath); } catch { }
+        }
+    }
+
+    private static async Task<int> WaitForNewPidAsync(string pidFile, int previousPid, TimeSpan timeout)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            if (File.Exists(pidFile)
+                && int.TryParse((await File.ReadAllTextAsync(pidFile)).Trim(), out var currentPid)
+                && currentPid != previousPid)
+            {
+                return currentPid;
+            }
+            await Task.Delay(10);
+        }
+        throw new TimeoutException($"Timed out waiting for new mock process PID (previous={previousPid}).");
+    }
+
+    private static bool IsUnixProcessAlive(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return !proc.HasExited;
+        }
+        catch
+        {
+            return false;
         }
     }
 }

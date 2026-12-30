@@ -928,12 +928,114 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
         await (parsed is null).Should().BeTrue();
     }
 
-    private static async Task WriteValidTestSrsStubAsync(string path)
+    [Test]
+    public async Task ValidateAndBuildSnapshot_25HourOldActiveRollbackAndCandidateSnapshots_ShouldNotBeDeletedPrematurely()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"v2rayn-tun-25h-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var srsA = Path.Combine(tempDir, "ipset-a.srs");
+            var srsB = Path.Combine(tempDir, "ipset-b.srs");
+            var srsUncommitted = Path.Combine(tempDir, "ipset-uncommitted.srs");
+            await WriteValidTestSrsStubAsync(srsA, extraByte: 0x01);
+            await WriteValidTestSrsStubAsync(srsB, extraByte: 0x02);
+            await WriteValidTestSrsStubAsync(srsUncommitted, extraByte: 0x03);
+
+            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-main", "main");
+
+            // 1. Active configuration uses rule-set A; backdate A's pinned snapshot to 25 hours ago.
+            var cfgA = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            cfgA.TunModeItem.EnableTun = true;
+            cfgA.TunModeItem.AutoRoute = true;
+            cfgA.TunModeItem.AutoRedirect = true;
+            cfgA.TunModeItem.RouteExcludeAddressSet = ["ipset-a"];
+            CoreConfigTestFactory.BindAppManagerConfig(cfgA);
+
+            var valA = NodeValidatorResult.Empty();
+            var ctxA = LinuxTunValidator.ValidateAndBuildSnapshot(
+                CoreConfigTestFactory.CreateContext(cfgA, node, ECoreType.sing_box) with { IsLinux = true, IsWindows = false, IsTunEnabled = true },
+                valA,
+                hasIndependentPreCore: false,
+                singboxVersionOverride: new Version(1, 14, 11),
+                localSrssDirOverride: tempDir);
+            await valA.Success.Should().BeTrue();
+            var pinnedPathA = ctxA.LinuxTunOptions!.VerifiedExcludeRulesets!["ipset-a"].path!;
+            await File.Exists(pinnedPathA).Should().BeTrue();
+            File.SetLastWriteTimeUtc(pinnedPathA, DateTime.UtcNow.AddHours(-25));
+
+            // 2. Build candidate B using new rule-set B, where B later fails (or succeeds as candidate build); A's 25h copy must NEVER be deleted during build!
+            var cfgB = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            cfgB.TunModeItem.EnableTun = true;
+            cfgB.TunModeItem.AutoRoute = true;
+            cfgB.TunModeItem.AutoRedirect = true;
+            cfgB.TunModeItem.RouteExcludeAddressSet = ["ipset-b"];
+            var valB = NodeValidatorResult.Empty();
+            var ctxB = LinuxTunValidator.ValidateAndBuildSnapshot(
+                CoreConfigTestFactory.CreateContext(cfgB, node, ECoreType.sing_box) with { IsLinux = true, IsWindows = false, IsTunEnabled = true },
+                valB,
+                hasIndependentPreCore: false,
+                singboxVersionOverride: new Version(1, 14, 11),
+                localSrssDirOverride: tempDir);
+            await valB.Success.Should().BeTrue();
+            await File.Exists(pinnedPathA).Should().BeTrue().Because("building candidate B must never delete running instance A's 25-hour-old snapshot");
+
+            var genA = new CoreConfigSingboxService(ctxA).GenerateClientConfigContent();
+            await genA.Success.Should().BeTrue();
+            await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(genA.Data!.ToString(), ctxA.LinuxTunOptions, out var verifyAErr)
+                .Should().BeTrue().Because(verifyAErr ?? string.Empty);
+
+            // 3. Even after B commits as active (with A retained as rollback, plus an uncommitted live candidate), post-commit cleanup must keep all three,
+            //    while pruning an unreferenced 25-hour-old orphan file.
+            var cfgUncommitted = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            cfgUncommitted.TunModeItem.EnableTun = true;
+            cfgUncommitted.TunModeItem.AutoRoute = true;
+            cfgUncommitted.TunModeItem.AutoRedirect = true;
+            cfgUncommitted.TunModeItem.RouteExcludeAddressSet = ["ipset-uncommitted"];
+            var valU = NodeValidatorResult.Empty();
+            var ctxUncommitted = LinuxTunValidator.ValidateAndBuildSnapshot(
+                CoreConfigTestFactory.CreateContext(cfgUncommitted, node, ECoreType.sing_box) with { IsLinux = true, IsWindows = false, IsTunEnabled = true },
+                valU,
+                hasIndependentPreCore: false,
+                singboxVersionOverride: new Version(1, 14, 11),
+                localSrssDirOverride: tempDir);
+            await valU.Success.Should().BeTrue();
+            var pinnedPathB = ctxB.LinuxTunOptions!.VerifiedExcludeRulesets!["ipset-b"].path!;
+            var pinnedPathU = ctxUncommitted.LinuxTunOptions!.VerifiedExcludeRulesets!["ipset-uncommitted"].path!;
+            File.SetLastWriteTimeUtc(pinnedPathB, DateTime.UtcNow.AddHours(-25));
+            File.SetLastWriteTimeUtc(pinnedPathU, DateTime.UtcNow.AddHours(-25));
+
+            var snapshotStoreDir = Path.Combine(tempDir, ".verified-rulesets");
+            var orphanPath = Path.Combine(snapshotStoreDir, "orphan-old-deadbeef01234567.srs");
+            await WriteValidTestSrsStubAsync(orphanPath, extraByte: 0x09);
+            File.SetLastWriteTimeUtc(orphanPath, DateTime.UtcNow.AddHours(-25));
+
+            LinuxTunValidator.PruneStaleRuleSetSnapshotsAfterCommit(
+                snapshotStoreDir,
+                protectedContexts: [ctxB, ctxA]);
+
+            await File.Exists(pinnedPathB).Should().BeTrue().Because("active instance B snapshot must be preserved");
+            await File.Exists(pinnedPathA).Should().BeTrue().Because("rollback instance A 25h snapshot must be preserved");
+            await File.Exists(pinnedPathU).Should().BeTrue().Because("uncommitted live candidate snapshot must be preserved");
+            await File.Exists(orphanPath).Should().BeFalse().Because("unreferenced >24h orphan snapshot should be pruned post-commit");
+
+            GC.KeepAlive(ctxUncommitted);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private static async Task WriteValidTestSrsStubAsync(string path, byte extraByte = 0x00)
     {
         await using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
         // sing-box .srs magic ("SRS") + version 1 + valid zlib-compressed non-empty payload
         await fs.WriteAsync(new byte[] { (byte)'S', (byte)'R', (byte)'S', 0x01 });
         await using var zlib = new ZLibStream(fs, CompressionLevel.Fastest, leaveOpen: true);
-        await zlib.WriteAsync(new byte[] { 0x01, 0x00, 0xFF, 0x00 });
+        await zlib.WriteAsync(new byte[] { 0x01, 0x00, 0xFF, extraByte });
     }
 }
