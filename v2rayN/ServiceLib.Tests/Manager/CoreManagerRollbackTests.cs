@@ -205,6 +205,65 @@ public class CoreManagerRollbackTests
         }
     }
 
+    [Test]
+    public async Task LoadCore_WhenBinConfigDirCreationFails_ShouldReleaseLifecycleGateAndAllowSubsequentCoreStop()
+    {
+        var binConfigDir = Path.Combine(Utils.StartupPath(), "binConfigs");
+        var backupDir = Path.Combine(Utils.StartupPath(), $"binConfigs.bak.{Guid.NewGuid():N}");
+        var hadExistingDir = Directory.Exists(binConfigDir);
+
+        try
+        {
+            var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            CoreConfigTestFactory.BindAppManagerConfig(config);
+            await CoreManager.Instance.Init(config, (_, _) => Task.CompletedTask);
+
+            if (hadExistingDir)
+            {
+                Directory.Move(binConfigDir, backupDir);
+            }
+
+            // Place a regular file at 'binConfigs' so Directory.CreateDirectory(binConfigs) throws IOException!
+            await File.WriteAllBytesAsync(binConfigDir, [0x01]);
+
+            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "node-dir-err", "dir-err");
+            var ctx = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box);
+
+            var loadOk = await CoreManager.Instance.LoadCore(ctx, preContext: null);
+            await loadOk.Should().BeFalse();
+
+            // Restore directory and verify CoreStop() completes immediately (proving _lifecycleGate permit was NOT leaked!)
+            File.Delete(binConfigDir);
+            if (hadExistingDir && Directory.Exists(backupDir))
+            {
+                Directory.Move(backupDir, binConfigDir);
+                hadExistingDir = false;
+            }
+
+            var stopTask = CoreManager.Instance.CoreStop();
+            var completedWithin1200ms = await Task.WhenAny(stopTask, Task.Delay(TimeSpan.FromMilliseconds(1200))) == stopTask;
+            await completedWithin1200ms.Should().BeTrue().Because("_lifecycleGate must always be released even when directory creation throws IOException");
+            await stopTask;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(binConfigDir))
+                {
+                    File.Delete(binConfigDir);
+                }
+                if (hadExistingDir && Directory.Exists(backupDir) && !Directory.Exists(binConfigDir))
+                {
+                    Directory.Move(backupDir, binConfigDir);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
     private static async Task<int> WaitForNewPidAsync(string pidFile, int previousPid, TimeSpan timeout)
     {
         var sw = Stopwatch.StartNew();

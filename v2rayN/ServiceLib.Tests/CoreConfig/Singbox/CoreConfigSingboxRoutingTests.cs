@@ -1030,6 +1030,85 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
         }
     }
 
+    [Test]
+    public async Task PruneStaleRuleSetSnapshots_ConcurrentWithCandidateReusing25HourSnapshot_ShouldNeverLoseFile()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"v2rayn-tun-race-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var srsRace = Path.Combine(tempDir, "ipset-race.srs");
+            await WriteValidTestSrsStubAsync(srsRace, extraByte: 0x42);
+            var snapshotStoreDir = Path.Combine(tempDir, ".verified-rulesets");
+
+            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-race", "race");
+            var cfg = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            cfg.TunModeItem.EnableTun = true;
+            cfg.TunModeItem.AutoRoute = true;
+            cfg.TunModeItem.AutoRedirect = true;
+            cfg.TunModeItem.RouteExcludeAddressSet = ["ipset-race"];
+            CoreConfigTestFactory.BindAppManagerConfig(cfg);
+
+            for (var round = 0; round < 35; round++)
+            {
+                // Pre-stage an old (>24h) unreferenced content-addressed file on disk before concurrent prune + reuse
+                if (Directory.Exists(snapshotStoreDir))
+                {
+                    foreach (var f in Directory.GetFiles(snapshotStoreDir))
+                    {
+                        File.SetLastWriteTimeUtc(f, DateTime.UtcNow.AddHours(-25));
+                    }
+                }
+
+                using var barrier = new Barrier(2);
+                var pruneTask = Task.Run(() =>
+                {
+                    barrier.SignalAndWait();
+                    LinuxTunValidator.PruneStaleRuleSetSnapshotsAfterCommit(
+                        snapshotStoreDir,
+                        protectedContexts: []);
+                });
+
+                var buildTask = Task.Run(async () =>
+                {
+                    barrier.SignalAndWait();
+                    var val = NodeValidatorResult.Empty();
+                    var ctx = await LinuxTunValidator.ValidateAndBuildSnapshotAsync(
+                        CoreConfigTestFactory.CreateContext(cfg, node, ECoreType.sing_box) with
+                        {
+                            IsLinux = true,
+                            IsWindows = false,
+                            IsTunEnabled = true,
+                        },
+                        val,
+                        hasIndependentPreCore: false,
+                        singboxVersionOverride: new Version(1, 14, 11),
+                        localSrssDirOverride: tempDir);
+                    return (val, ctx);
+                });
+
+                await pruneTask;
+                var (valResult, builtCtx) = await buildTask;
+
+                await valResult.Success.Should().BeTrue().Because($"round {round}: {string.Join("; ", valResult.Errors)}");
+                var pinnedPath = builtCtx.LinuxTunOptions!.VerifiedExcludeRulesets!["ipset-race"].path!;
+                await File.Exists(pinnedPath).Should().BeTrue().Because($"round {round}: reused snapshot file disappeared under concurrent prune");
+
+                var gen = new CoreConfigSingboxService(builtCtx).GenerateClientConfigContent();
+                await gen.Success.Should().BeTrue();
+                await LinuxTunValidator.VerifyFinalLinuxTunCandidateJson(gen.Data!.ToString(), builtCtx.LinuxTunOptions, out var verifyErr)
+                    .Should().BeTrue().Because($"round {round}: {verifyErr}");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
     private static async Task WriteValidTestSrsStubAsync(string path, byte extraByte = 0x00)
     {
         await using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);

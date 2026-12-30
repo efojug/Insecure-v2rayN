@@ -92,31 +92,45 @@ public class CoreManager
 
         var entryStopGen = Interlocked.Read(ref _stopGeneration);
         await _lifecycleGate.WaitAsync().ConfigureAwait(false);
-        using var loadCts = new CancellationTokenSource();
-        lock (_lifecycleSync)
-        {
-            if (Interlocked.Read(ref _stopGeneration) != entryStopGen)
-            {
-                _lifecycleGate.Release();
-                return false;
-            }
-            _activeLoadCts = loadCts;
-        }
-
-        var loadToken = loadCts.Token;
-        var node = mainContext.Node;
-        var binConfigDir = Utils.GetBinConfigPath();
-        Directory.CreateDirectory(binConfigDir);
-
-        var targetMainPath = Utils.GetBinConfigPath(Global.CoreConfigFileName);
-        var targetPrePath = Utils.GetBinConfigPath(Global.CorePreConfigFileName);
-        var stagingMainPath = Utils.GetBinConfigPath($".{Global.CoreConfigFileName}.{Utils.GetGuid(false)}.candidate");
-        var stagingPrePath = preContext is not null
-            ? Utils.GetBinConfigPath($".{Global.CorePreConfigFileName}.{Utils.GetGuid(false)}.candidate")
-            : null;
-
+        CancellationTokenSource? loadCts = null;
+        string? stagingMainPath = null;
+        string? stagingPrePath = null;
         try
         {
+            loadCts = new CancellationTokenSource();
+            lock (_lifecycleSync)
+            {
+                if (Interlocked.Read(ref _stopGeneration) != entryStopGen)
+                {
+                    return false;
+                }
+                _activeLoadCts = loadCts;
+            }
+
+            var loadToken = loadCts.Token;
+            var node = mainContext.Node;
+            string binConfigDir;
+            string targetMainPath;
+            string targetPrePath;
+            try
+            {
+                binConfigDir = Utils.GetBinConfigPath();
+                Directory.CreateDirectory(binConfigDir);
+
+                targetMainPath = Utils.GetBinConfigPath(Global.CoreConfigFileName);
+                targetPrePath = Utils.GetBinConfigPath(Global.CorePreConfigFileName);
+                stagingMainPath = Utils.GetBinConfigPath($".{Global.CoreConfigFileName}.{Utils.GetGuid(false)}.candidate");
+                stagingPrePath = preContext is not null
+                    ? Utils.GetBinConfigPath($".{Global.CorePreConfigFileName}.{Utils.GetGuid(false)}.candidate")
+                    : null;
+            }
+            catch (Exception ex)
+            {
+                Logging.SaveLog(_tag, ex);
+                await UpdateFunc(true, ex.Message);
+                return false;
+            }
+
             // 1. Generate and preflight-check candidate config(s) BEFORE stopping the currently running core!
             var result = await CoreConfigHandler.GenerateClientConfig(mainContext, stagingMainPath);
             if (IsStopRequested(entryStopGen, loadToken))
@@ -344,18 +358,25 @@ public class CoreManager
         }
         finally
         {
-            TryDeleteFileQuietly(stagingMainPath);
+            if (stagingMainPath is not null)
+            {
+                TryDeleteFileQuietly(stagingMainPath);
+            }
             if (stagingPrePath is not null)
             {
                 TryDeleteFileQuietly(stagingPrePath);
             }
 
-            lock (_lifecycleSync)
+            if (loadCts is not null)
             {
-                if (ReferenceEquals(_activeLoadCts, loadCts))
+                lock (_lifecycleSync)
                 {
-                    _activeLoadCts = null;
+                    if (ReferenceEquals(_activeLoadCts, loadCts))
+                    {
+                        _activeLoadCts = null;
+                    }
                 }
+                loadCts.Dispose();
             }
             _lifecycleGate.Release();
         }

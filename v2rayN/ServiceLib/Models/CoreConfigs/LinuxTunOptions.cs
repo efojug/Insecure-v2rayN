@@ -40,8 +40,11 @@ public static partial class LinuxTunValidator
     private static readonly ConcurrentDictionary<string, (DateTime ExeWriteUtc, bool IsValid, string Reason)> _srsDecompileCache =
         new(StringComparer.Ordinal);
 
-    private static readonly object _liveSnapshotsLock = new();
+    // Unified synchronization lock shared by snapshot reuse/creation, in-flight candidate reservations,
+    // live LinuxTunOptions registration, and post-commit stale file pruning.
+    private static readonly object _snapshotStoreLock = new();
     private static readonly List<WeakReference<LinuxTunOptions>> _liveSnapshots = [];
+    private static readonly HashSet<HashSet<string>> _inFlightPinnedPathSets = [];
 
     [GeneratedRegex(@"sing-box\s+version\s+v?(?<maj>\d+)\.(?<min>\d+)(?:\.(?<pat>\d+))?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SingboxVersionRegex();
@@ -182,87 +185,99 @@ public static partial class LinuxTunValidator
         }
 
         var resolveRealSingboxExe = singboxExePathOverride is not null || singboxVersionOverride is null;
-        var (setsOk, excludeSets, verifiedExcludeMap, verifiedHashMap, setError) = await ValidateRouteExcludeAddressSetsCoreAsync(
-                tun.RouteExcludeAddressSet,
-                isolatedContext.RoutingItem,
-                localSrssDirOverride,
-                singboxExePathOverride,
-                resolveRealSingboxExe,
-                pinSnapshotCopies: true,
-                cancellationToken)
-            .ConfigureAwait(false);
-        if (!setsOk)
+        var inFlightReservation = BeginInFlightSnapshotReservation();
+        try
         {
-            validatorResult.Errors.Add(setError!);
-        }
-
-        var dnsHijackEnabled = !string.Equals(tun.DnsMode, "disabled", StringComparison.OrdinalIgnoreCase);
-        if (!TryBuildPreMatchBypassRules(
-                tun.PreMatchBypassRules,
-                dnsHijackEnabled,
-                isolatedContext.RoutingItem,
-                out var bypassRules,
-                validatorResult.Warnings,
-                out var bypassError))
-        {
-            validatorResult.Errors.Add(bypassError!);
-        }
-        else if (bypassRules is { Count: > 0 }
-                 && !effectiveVersion.Equals(SemanticVersion.Zero)
-                 && effectiveVersion < _minBypassVersion)
-        {
-            validatorResult.Errors.Add(LinuxAutoRedirectTexts.MsgSingboxVersionTooOldForBypass(effectiveVersion.ToStandardVersionString()));
-        }
-
-        if (!TryNormalizeBridgeSocketPath(tun.BridgeNotifySocketPath, out var socketPath, out var socketError))
-        {
-            validatorResult.Errors.Add(socketError!);
-        }
-
-        if (!validatorResult.Success)
-        {
-            return isolatedContext;
-        }
-
-        IReadOnlyDictionary<string, Ruleset4Sbox>? immutableExcludeMap = null;
-        if (verifiedExcludeMap is { Count: > 0 })
-        {
-            var clonedDict = new Dictionary<string, Ruleset4Sbox>(verifiedExcludeMap.Count, StringComparer.Ordinal);
-            foreach (var (k, v) in verifiedExcludeMap)
+            var (setsOk, excludeSets, verifiedExcludeMap, verifiedHashMap, setError) = await ValidateRouteExcludeAddressSetsCoreAsync(
+                    tun.RouteExcludeAddressSet,
+                    isolatedContext.RoutingItem,
+                    localSrssDirOverride,
+                    singboxExePathOverride,
+                    resolveRealSingboxExe,
+                    pinSnapshotCopies: true,
+                    inFlightReservation,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (!setsOk)
             {
-                clonedDict[k] = JsonUtils.DeepCopy(v);
+                validatorResult.Errors.Add(setError!);
             }
-            immutableExcludeMap = new ReadOnlyDictionary<string, Ruleset4Sbox>(clonedDict);
+
+            var dnsHijackEnabled = !string.Equals(tun.DnsMode, "disabled", StringComparison.OrdinalIgnoreCase);
+            if (!TryBuildPreMatchBypassRules(
+                    tun.PreMatchBypassRules,
+                    dnsHijackEnabled,
+                    isolatedContext.RoutingItem,
+                    out var bypassRules,
+                    validatorResult.Warnings,
+                    out var bypassError))
+            {
+                validatorResult.Errors.Add(bypassError!);
+            }
+            else if (bypassRules is { Count: > 0 }
+                     && !effectiveVersion.Equals(SemanticVersion.Zero)
+                     && effectiveVersion < _minBypassVersion)
+            {
+                validatorResult.Errors.Add(LinuxAutoRedirectTexts.MsgSingboxVersionTooOldForBypass(effectiveVersion.ToStandardVersionString()));
+            }
+
+            if (!TryNormalizeBridgeSocketPath(tun.BridgeNotifySocketPath, out var socketPath, out var socketError))
+            {
+                validatorResult.Errors.Add(socketError!);
+            }
+
+            if (!validatorResult.Success)
+            {
+                return isolatedContext;
+            }
+
+            IReadOnlyDictionary<string, Ruleset4Sbox>? immutableExcludeMap = null;
+            if (verifiedExcludeMap is { Count: > 0 })
+            {
+                var clonedDict = new Dictionary<string, Ruleset4Sbox>(verifiedExcludeMap.Count, StringComparer.Ordinal);
+                foreach (var (k, v) in verifiedExcludeMap)
+                {
+                    clonedDict[k] = JsonUtils.DeepCopy(v);
+                }
+                immutableExcludeMap = new ReadOnlyDictionary<string, Ruleset4Sbox>(clonedDict);
+            }
+
+            IReadOnlyDictionary<string, string>? immutableHashMap = verifiedHashMap is { Count: > 0 }
+                ? new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(verifiedHashMap, StringComparer.Ordinal))
+                : null;
+
+            IReadOnlyList<Rule4Sbox>? immutableBypassRules = bypassRules is { Count: > 0 }
+                ? Array.AsReadOnly(bypassRules.Select(r => JsonUtils.DeepCopy(r)).ToArray())
+                : null;
+
+            var snapshot = new LinuxTunOptions
+            {
+                TunInterfaceName = DefaultTunInterfaceName,
+                DualStack = tun.EnableIPv6Address,
+                TunAddresses = Array.AsReadOnly(tunAddresses.ToArray()),
+                IncludeInterface = includeInterfaces is { Count: > 0 } ? Array.AsReadOnly(includeInterfaces.ToArray()) : null,
+                IncludeMacAddress = includeMacs is { Count: > 0 } ? Array.AsReadOnly(includeMacs.ToArray()) : null,
+                RouteExcludeAddressSet = excludeSets is { Count: > 0 } ? Array.AsReadOnly(excludeSets.ToArray()) : null,
+                VerifiedExcludeRulesets = immutableExcludeMap,
+                VerifiedExcludeRulesetHashes = immutableHashMap,
+                PreMatchBypassRules = immutableBypassRules,
+                BridgeNotifySocketPath = socketPath,
+                LocalSrssDir = localSrssDirOverride,
+            };
+
+            // Atomically register live snapshot and release temporary in-flight reservation under _snapshotStoreLock.
+            CommitLiveSnapshotAndReleaseReservation(snapshot, inFlightReservation);
+            inFlightReservation = null;
+
+            return isolatedContext with
+            {
+                LinuxTunOptions = snapshot,
+            };
         }
-
-        IReadOnlyDictionary<string, string>? immutableHashMap = verifiedHashMap is { Count: > 0 }
-            ? new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(verifiedHashMap, StringComparer.Ordinal))
-            : null;
-
-        IReadOnlyList<Rule4Sbox>? immutableBypassRules = bypassRules is { Count: > 0 }
-            ? Array.AsReadOnly(bypassRules.Select(r => JsonUtils.DeepCopy(r)).ToArray())
-            : null;
-
-        var snapshot = new LinuxTunOptions
+        finally
         {
-            TunInterfaceName = DefaultTunInterfaceName,
-            DualStack = tun.EnableIPv6Address,
-            TunAddresses = Array.AsReadOnly(tunAddresses.ToArray()),
-            IncludeInterface = includeInterfaces is { Count: > 0 } ? Array.AsReadOnly(includeInterfaces.ToArray()) : null,
-            IncludeMacAddress = includeMacs is { Count: > 0 } ? Array.AsReadOnly(includeMacs.ToArray()) : null,
-            RouteExcludeAddressSet = excludeSets is { Count: > 0 } ? Array.AsReadOnly(excludeSets.ToArray()) : null,
-            VerifiedExcludeRulesets = immutableExcludeMap,
-            VerifiedExcludeRulesetHashes = immutableHashMap,
-            PreMatchBypassRules = immutableBypassRules,
-            BridgeNotifySocketPath = socketPath,
-            LocalSrssDir = localSrssDirOverride,
-        };
-        RegisterLiveSnapshot(snapshot);
-
-        return isolatedContext with
-        {
-            LinuxTunOptions = snapshot,
-        };
+            ReleaseInFlightSnapshotReservation(inFlightReservation);
+        }
     }
 
     public static bool VerifyFinalLinuxTunCandidateJson(string? jsonContent, LinuxTunOptions expected, out string? error)
@@ -681,6 +696,7 @@ public static partial class LinuxTunValidator
                 singboxExePathOverride,
                 resolveRealSingboxExe: true,
                 pinSnapshotCopies: false,
+                inFlightReservation: null,
                 CancellationToken.None))
             .GetAwaiter()
             .GetResult();
@@ -703,6 +719,7 @@ public static partial class LinuxTunValidator
                 singboxExePathOverride,
                 resolveRealSingboxExe: true,
                 pinSnapshotCopies: false,
+                inFlightReservation: null,
                 cancellationToken)
             .ConfigureAwait(false);
         return (ok, tags, err);
@@ -715,6 +732,7 @@ public static partial class LinuxTunValidator
         string? singboxExePathOverride,
         bool resolveRealSingboxExe,
         bool pinSnapshotCopies,
+        HashSet<string>? inFlightReservation,
         CancellationToken cancellationToken)
     {
         if (rawTags is null)
@@ -780,6 +798,7 @@ public static partial class LinuxTunValidator
                         customObj,
                         snapshotStoreDir,
                         pinSnapshotCopies,
+                        inFlightReservation,
                         singboxExe,
                         cancellationToken)
                     .ConfigureAwait(false);
@@ -810,6 +829,7 @@ public static partial class LinuxTunValidator
                     format: "binary",
                     snapshotStoreDir,
                     pinSnapshotCopies,
+                    inFlightReservation,
                     singboxExe,
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -908,6 +928,7 @@ public static partial class LinuxTunValidator
         JsonObject rawRuleset,
         string snapshotStoreDir,
         bool pinSnapshotCopy,
+        HashSet<string>? inFlightReservation,
         string? singboxExe,
         CancellationToken cancellationToken)
     {
@@ -998,6 +1019,7 @@ public static partial class LinuxTunValidator
                     format,
                     snapshotStoreDir,
                     pinSnapshotCopy,
+                    inFlightReservation,
                     singboxExe,
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -1037,6 +1059,7 @@ public static partial class LinuxTunValidator
         string format,
         string snapshotStoreDir,
         bool pinSnapshotCopy,
+        HashSet<string>? inFlightReservation,
         string? singboxExe,
         CancellationToken cancellationToken)
     {
@@ -1093,9 +1116,13 @@ public static partial class LinuxTunValidator
             }
 
             var pinnedPath = Path.GetFullPath(Path.Combine(snapshotStoreDir, $"{SanitizeTagForFileName(tag)}-{sha256[..16]}{ext}"));
-            if (!File.Exists(pinnedPath) || !string.Equals(ComputeFileSha256Hex(pinnedPath), sha256, StringComparison.OrdinalIgnoreCase))
+            lock (_snapshotStoreLock)
             {
-                File.Move(tempCandidatePath, pinnedPath, overwrite: true);
+                inFlightReservation?.Add(pinnedPath);
+                if (!File.Exists(pinnedPath) || !string.Equals(ComputeFileSha256Hex(pinnedPath), sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Move(tempCandidatePath, pinnedPath, overwrite: true);
+                }
             }
 
             return (true, pinnedPath, sha256, string.Empty);
@@ -1125,25 +1152,50 @@ public static partial class LinuxTunValidator
         return sb.Length > 0 ? sb.ToString() : "ruleset";
     }
 
-    private static void RegisterLiveSnapshot(LinuxTunOptions snapshot)
+    private static HashSet<string> BeginInFlightSnapshotReservation()
     {
-        if (snapshot.VerifiedExcludeRulesets is not { Count: > 0 })
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var set = new HashSet<string>(comparer);
+        lock (_snapshotStoreLock)
+        {
+            _inFlightPinnedPathSets.Add(set);
+        }
+        return set;
+    }
+
+    private static void CommitLiveSnapshotAndReleaseReservation(LinuxTunOptions snapshot, HashSet<string>? reservation)
+    {
+        lock (_snapshotStoreLock)
+        {
+            if (snapshot.VerifiedExcludeRulesets is { Count: > 0 })
+            {
+                _liveSnapshots.RemoveAll(wr => !wr.TryGetTarget(out _));
+                _liveSnapshots.Add(new WeakReference<LinuxTunOptions>(snapshot));
+            }
+            if (reservation is not null)
+            {
+                _inFlightPinnedPathSets.Remove(reservation);
+            }
+        }
+    }
+
+    private static void ReleaseInFlightSnapshotReservation(HashSet<string>? reservation)
+    {
+        if (reservation is null)
         {
             return;
         }
-
-        lock (_liveSnapshotsLock)
+        lock (_snapshotStoreLock)
         {
-            _liveSnapshots.RemoveAll(wr => !wr.TryGetTarget(out _));
-            _liveSnapshots.Add(new WeakReference<LinuxTunOptions>(snapshot));
+            _inFlightPinnedPathSets.Remove(reservation);
         }
     }
 
     /// <summary>
     ///     Prunes unreferenced versioned rule-set snapshot files older than <paramref name="maxUnreferencedAge" /> (default 24h).
     ///     Must be invoked ONLY after a successful core switchover commit — never during candidate build/validation —
-    ///     and always preserves files referenced by the active instance, the retained rollback instance, any uncommitted
-    ///     candidate <see cref="LinuxTunOptions" /> still alive in memory, and active on-disk config JSON files.
+    ///     and executes atomically under <see cref="_snapshotStoreLock" /> so concurrent snapshot reuse/registration
+    ///     can never race with file deletion.
     /// </summary>
     public static void PruneStaleRuleSetSnapshotsAfterCommit(
         string? snapshotStoreDir,
@@ -1159,43 +1211,7 @@ public static partial class LinuxTunValidator
             }
 
             var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-            var keepSet = new HashSet<string>(pathComparer);
-
-            static void CollectSnapshotPathsFromOptions(LinuxTunOptions? opts, HashSet<string> target)
-            {
-                if (opts?.VerifiedExcludeRulesets is not { Count: > 0 } map)
-                {
-                    return;
-                }
-
-                foreach (var rs in map.Values)
-                {
-                    if (!string.IsNullOrWhiteSpace(rs.path))
-                    {
-                        try { target.Add(Path.GetFullPath(rs.path)); } catch { }
-                    }
-                }
-            }
-
-            foreach (var ctx in protectedContexts ?? [])
-            {
-                CollectSnapshotPathsFromOptions(ctx?.LinuxTunOptions, keepSet);
-            }
-
-            lock (_liveSnapshotsLock)
-            {
-                for (var i = _liveSnapshots.Count - 1; i >= 0; i--)
-                {
-                    if (_liveSnapshots[i].TryGetTarget(out var liveOpts))
-                    {
-                        CollectSnapshotPathsFromOptions(liveOpts, keepSet);
-                    }
-                    else
-                    {
-                        _liveSnapshots.RemoveAt(i);
-                    }
-                }
-            }
+            var diskConfigPaths = new List<string>();
 
             foreach (var cfgJsonPath in protectedConfigJsonPaths ?? [])
             {
@@ -1213,7 +1229,7 @@ public static partial class LinuxTunValidator
                         var rsPath = rsObj["path"]?.GetValue<string>();
                         if (!string.IsNullOrWhiteSpace(rsPath) && Path.IsPathRooted(rsPath))
                         {
-                            keepSet.Add(Path.GetFullPath(rsPath));
+                            diskConfigPaths.Add(Path.GetFullPath(rsPath));
                         }
                     }
                 }
@@ -1222,32 +1238,83 @@ public static partial class LinuxTunValidator
                 }
             }
 
-            var nowUtc = DateTime.UtcNow;
-            var cutoffUtc = nowUtc - (maxUnreferencedAge ?? TimeSpan.FromHours(24));
-            var stageTempCutoffUtc = nowUtc - TimeSpan.FromMinutes(15);
-
-            foreach (var file in Directory.GetFiles(snapshotStoreDir))
+            static void CollectSnapshotPathsFromOptions(LinuxTunOptions? opts, HashSet<string> target)
             {
-                var fileName = Path.GetFileName(file);
-                var full = Path.GetFullPath(file);
-                if (keepSet.Contains(full))
+                if (opts?.VerifiedExcludeRulesets is not { Count: > 0 } map)
                 {
-                    continue;
+                    return;
                 }
 
-                var mtimeUtc = File.GetLastWriteTimeUtc(full);
-                if (fileName.StartsWith(".stage-", StringComparison.Ordinal))
+                foreach (var rs in map.Values)
                 {
-                    if (mtimeUtc < stageTempCutoffUtc)
+                    if (!string.IsNullOrWhiteSpace(rs.path))
+                    {
+                        try { target.Add(Path.GetFullPath(rs.path)); } catch { }
+                    }
+                }
+            }
+
+            lock (_snapshotStoreLock)
+            {
+                if (!Directory.Exists(snapshotStoreDir))
+                {
+                    return;
+                }
+
+                var keepSet = new HashSet<string>(diskConfigPaths, pathComparer);
+
+                foreach (var ctx in protectedContexts ?? [])
+                {
+                    CollectSnapshotPathsFromOptions(ctx?.LinuxTunOptions, keepSet);
+                }
+
+                foreach (var inFlightSet in _inFlightPinnedPathSets)
+                {
+                    foreach (var reservedPath in inFlightSet)
+                    {
+                        keepSet.Add(reservedPath);
+                    }
+                }
+
+                for (var i = _liveSnapshots.Count - 1; i >= 0; i--)
+                {
+                    if (_liveSnapshots[i].TryGetTarget(out var liveOpts))
+                    {
+                        CollectSnapshotPathsFromOptions(liveOpts, keepSet);
+                    }
+                    else
+                    {
+                        _liveSnapshots.RemoveAt(i);
+                    }
+                }
+
+                var nowUtc = DateTime.UtcNow;
+                var cutoffUtc = nowUtc - (maxUnreferencedAge ?? TimeSpan.FromHours(24));
+                var stageTempCutoffUtc = nowUtc - TimeSpan.FromMinutes(15);
+
+                foreach (var file in Directory.GetFiles(snapshotStoreDir))
+                {
+                    var fileName = Path.GetFileName(file);
+                    var full = Path.GetFullPath(file);
+                    if (keepSet.Contains(full))
+                    {
+                        continue;
+                    }
+
+                    var mtimeUtc = File.GetLastWriteTimeUtc(full);
+                    if (fileName.StartsWith(".stage-", StringComparison.Ordinal))
+                    {
+                        if (mtimeUtc < stageTempCutoffUtc)
+                        {
+                            try { File.Delete(full); } catch { }
+                        }
+                        continue;
+                    }
+
+                    if (mtimeUtc < cutoffUtc)
                     {
                         try { File.Delete(full); } catch { }
                     }
-                    continue;
-                }
-
-                if (mtimeUtc < cutoffUtc)
-                {
-                    try { File.Delete(full); } catch { }
                 }
             }
         }
