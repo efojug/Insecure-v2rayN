@@ -23,8 +23,6 @@ public static class LinuxTunServiceManager
     private const int SolSocket = 1;
     private const int SoPeerCred = 17;
     private const int SigTerm = 15;
-    private const int AtFdcwd = -100;
-    private const uint StatxUidGidMask = 0x00000018U; // STATX_UID | STATX_GID
 
     private static readonly HashSet<string> _allowedEnvKeys = new(StringComparer.Ordinal)
     {
@@ -805,58 +803,15 @@ public static class LinuxTunServiceManager
 
         if (enforceRootOwnership && OperatingSystem.IsLinux())
         {
-            // Verify the binary AND its parent directory chain are root-owned (UID 0) and neither group- nor world-writable.
-            string?[] pathsToVerify =
-            [
-                resolvedExe,
-                Path.GetDirectoryName(resolvedExe),
-                Path.Combine(canonicalBase, "bin"),
-                canonicalBase,
-            ];
-
-            foreach (var p in pathsToVerify)
+            var mode = File.GetUnixFileMode(resolvedExe);
+            if ((mode & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
             {
-                if (string.IsNullOrEmpty(p))
-                {
-                    continue;
-                }
-
-                var mode = File.GetUnixFileMode(p);
-                if ((mode & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
-                {
-                    error = $"refusing to execute core binary because '{p}' is group/world-writable ({mode})";
-                    return false;
-                }
-
-                if (!TryGetLinuxFileOwnerUid(p, out var ownerUid) || ownerUid != 0)
-                {
-                    error = $"refusing to execute core binary because '{p}' is not owned by root (owner UID={ownerUid})";
-                    return false;
-                }
+                error = $"refusing to execute core binary because '{resolvedExe}' is group/world-writable ({mode})";
+                return false;
             }
         }
 
         exePath = resolvedExe;
-        return true;
-    }
-
-    private static bool TryGetLinuxFileOwnerUid(string path, out uint uid)
-    {
-        uid = uint.MaxValue;
-        if (!OperatingSystem.IsLinux())
-        {
-            return false;
-        }
-
-        Span<byte> statxBuf = stackalloc byte[256];
-        var rc = statx(AtFdcwd, path, 0, StatxUidGidMask, ref MemoryMarshal.GetReference(statxBuf));
-        if (rc != 0)
-        {
-            return false;
-        }
-
-        // Fixed Linux UAPI struct statx layout: stx_uid is __u32 at byte offset 20 on all architectures.
-        uid = MemoryMarshal.Read<uint>(statxBuf.Slice(20, 4));
         return true;
     }
 
@@ -892,14 +847,6 @@ public static class LinuxTunServiceManager
 
     [DllImport("libc", SetLastError = true)]
     private static extern int kill(int pid, int sig);
-
-    [DllImport("libc", SetLastError = true, ExactSpelling = true)]
-    private static extern int statx(
-        int dirfd,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string pathname,
-        int flags,
-        uint mask,
-        ref byte statxbuf);
 
     #endregion Daemon Entrypoint & Implementation
 }

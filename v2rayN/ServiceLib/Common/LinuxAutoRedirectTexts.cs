@@ -19,8 +19,16 @@ public static class LinuxAutoRedirectTexts
              : "Auto-optimize eligible Direct rules to kernel bypass";
 
     public static string TbTunAutoBypassDirectTip =>
-        IsZh ? "自动将路由表中的纯 IP / 纯 IP 规则集 Direct 规则转换为 action=bypass（保留 outbound=direct 回退，无需手写游戏端口或单独维护 bypass 规则集）"
-             : "Automatically convert eligible pure-IP and pure-IP rule-set Direct rules to action=bypass while keeping outbound=direct as fallback";
+        IsZh ? "自动为路由表中的 Direct 规则（含 IP、geoip、geosite 及自定义规则集）添加 action=bypass 并保留 outbound=direct 回退，交由 sing-box 首包预匹配按需直通"
+             : "Automatically add action=bypass (keeping outbound=direct fallback) to eligible Direct rules so sing-box PreMatch can kernel-bypass whenever safe";
+
+    public static string TbTunDnsReverseMapping =>
+        IsZh ? "启用 DNS 反向映射优化 TCP 直连预匹配 (reverse_mapping)"
+             : "Enable DNS reverse mapping for TCP PreMatch bypass (reverse_mapping)";
+
+    public static string TbTunDnsReverseMappingTip =>
+        IsZh ? "开启 dns.reverse_mapping 并在首包已知域名时跳过重复 sniff，让 Steam 下载、国内视频等 TCP 大流量也能在 SYN 首包走内核直通（保留真实双栈 IP，无需开启全局 FakeIP）"
+             : "Enable dns.reverse_mapping and skip redundant sniff when domain is already known on TCP SYN, allowing TCP direct downloads/streams to kernel-bypass without FakeIP";
 
     public static string TbTunIncludeInterface =>
         IsZh ? "接管网卡列表 (include_interface)" : "Include Interfaces (include_interface)";

@@ -10,6 +10,10 @@ public partial class CoreConfigSingboxService
             if (item is { Enabled: true })
             {
                 GenDnsCustom();
+                if (context.LinuxTunOptions is { EnableDnsReverseMapping: true } && _coreConfig.dns is not null)
+                {
+                    _coreConfig.dns.reverse_mapping ??= true;
+                }
                 return;
             }
 
@@ -18,6 +22,10 @@ public partial class CoreConfigSingboxService
 
             _coreConfig.dns ??= new Dns4Sbox();
             _coreConfig.dns.optimistic = context.SimpleDnsItem.ServeStale == true ? true : null;
+            if (context.LinuxTunOptions is { EnableDnsReverseMapping: true })
+            {
+                _coreConfig.dns.reverse_mapping = true;
+            }
 
             // final dns
             var useDirectDns = UseDirectDns();

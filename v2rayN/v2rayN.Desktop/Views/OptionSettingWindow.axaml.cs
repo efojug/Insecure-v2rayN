@@ -137,6 +137,7 @@ public partial class OptionSettingWindow : WindowBase<OptionSettingViewModel>
             this.Bind(ViewModel, vm => vm.TunIPv6Address, v => v.cmbIpv6Address.SelectedValue).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunAutoRedirect, v => v.togTunAutoRedirect.IsChecked).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunAutoBypassDirectRules, v => v.togTunAutoBypassDirect.IsChecked).DisposeWith(disposables);
+            this.Bind(ViewModel, vm => vm.TunEnableDnsReverseMapping, v => v.togTunDnsReverseMapping.IsChecked).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunIncludeInterface, v => v.txtTunIncludeInterface.Text).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunIncludeMacAddress, v => v.txtTunIncludeMacAddress.Text).DisposeWith(disposables);
             this.Bind(ViewModel, vm => vm.TunRouteExcludeAddressSet, v => v.txtTunRouteExcludeAddressSet.Text).DisposeWith(disposables);

@@ -104,6 +104,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
     [Reactive] public partial string TunIPv6Address { get; set; }
     [Reactive] public partial bool TunAutoRedirect { get; set; }
     [Reactive] public partial bool TunAutoBypassDirectRules { get; set; }
+    [Reactive] public partial bool TunEnableDnsReverseMapping { get; set; }
     [Reactive] public partial string TunIncludeInterface { get; set; }
     [Reactive] public partial string TunIncludeMacAddress { get; set; }
     [Reactive] public partial string TunRouteExcludeAddressSet { get; set; }
@@ -277,6 +278,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         TunIPv6Address = _config.TunModeItem.IPv6Address;
         TunAutoRedirect = _config.TunModeItem.AutoRedirect;
         TunAutoBypassDirectRules = _config.TunModeItem.AutoBypassDirectRules;
+        TunEnableDnsReverseMapping = _config.TunModeItem.EnableTunDnsReverseMapping;
         TunIncludeInterface = Utils.List2String(_config.TunModeItem.IncludeInterface);
         TunIncludeMacAddress = Utils.List2String(_config.TunModeItem.IncludeMacAddress);
         TunRouteExcludeAddressSet = Utils.List2String(_config.TunModeItem.RouteExcludeAddressSet);
@@ -541,6 +543,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         {
             _config.TunModeItem.AutoRedirect = TunAutoRedirect;
             _config.TunModeItem.AutoBypassDirectRules = TunAutoBypassDirectRules;
+            _config.TunModeItem.EnableTunDnsReverseMapping = TunEnableDnsReverseMapping;
             _config.TunModeItem.IncludeInterface = normalizedTunInterfaces;
             _config.TunModeItem.IncludeMacAddress = normalizedTunMacs;
             _config.TunModeItem.RouteExcludeAddressSet = normalizedTunExcludeSets;
