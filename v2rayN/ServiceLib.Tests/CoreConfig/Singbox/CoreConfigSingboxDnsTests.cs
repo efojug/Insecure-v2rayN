@@ -492,6 +492,13 @@ public class CoreConfigSingboxDnsTests : CoreConfigSingboxServiceTestsBase
             new()
             {
                 Enabled = true,
+                RuleType = ERuleType.Routing,
+                OutboundTag = Global.DirectTag,
+                Ip = ["geoip:cn"],
+            },
+            new()
+            {
+                Enabled = true,
                 OutboundTag = Global.DirectTag,
                 Domain = ["geosite:cn"],
             },
@@ -510,80 +517,120 @@ public class CoreConfigSingboxDnsTests : CoreConfigSingboxServiceTestsBase
             });
         }
 
-        var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-sel-fakeip", "sel-fakeip");
-        var context = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+        var tempSrssDir = Path.Combine(Path.GetTempPath(), $"v2rayn-sel-fakeip-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempSrssDir);
+        try
         {
-            RoutingItem = new RoutingItem
+            await File.WriteAllBytesAsync(Path.Combine(tempSrssDir, "geosite-gfw.srs"), [0x53, 0x52, 0x53, 0x01]);
+
+            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-sel-fakeip", "sel-fakeip");
+            var context = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
             {
-                Id = "r-selective-fakeip",
-                Remarks = "selective-fakeip",
-                DomainStrategy = Global.AsIs,
-                DomainStrategy4Singbox = string.Empty,
-                RuleSet = JsonUtils.Serialize(rulesList),
-            },
-        };
+                LinuxTunOptions = new LinuxTunOptions { LocalSrssDir = tempSrssDir },
+                RoutingItem = new RoutingItem
+                {
+                    Id = "r-selective-fakeip",
+                    Remarks = "selective-fakeip",
+                    DomainStrategy = Global.AsIs,
+                    DomainStrategy4Singbox = string.Empty,
+                    RuleSet = JsonUtils.Serialize(rulesList),
+                },
+            };
 
-        var cfg = GenerateConfig(context);
-        var dnsRules = cfg.dns.rules!;
+            var cfg = GenerateConfig(context);
+            var dnsRules = cfg.dns.rules!;
 
-        // 1. Explicit proxy domain rule (geosite-google): A/AAAA -> fake-ip, SVCB/HTTPS (64,65) -> predefined NOERROR before remote-dns
-        var googleFakeIdx = dnsRules.FindIndex(r =>
-            r.rule_set?.Contains("geosite-google") == true
-            && r.server == Global.SingboxFakeDNSTag
-            && r.query_type?.SequenceEqual([1, 28]) == true);
-        var googleRemoteIdx = dnsRules.FindIndex(r =>
-            r.rule_set?.Contains("geosite-google") == true
-            && r.server == Global.SingboxRemoteDNSTag);
-        await (googleFakeIdx >= 0 && googleRemoteIdx > googleFakeIdx).Should().BeTrue();
+            // 1. Explicit proxy domain rule (geosite-google): A/AAAA -> fake-ip, SVCB/HTTPS (64,65) -> predefined NOERROR before remote-dns
+            var googleFakeIdx = dnsRules.FindIndex(r =>
+                r.rule_set?.Contains("geosite-google") == true
+                && r.server == Global.SingboxFakeDNSTag
+                && r.query_type?.SequenceEqual([1, 28]) == true);
+            var googleRemoteIdx = dnsRules.FindIndex(r =>
+                r.rule_set?.Contains("geosite-google") == true
+                && r.server == Global.SingboxRemoteDNSTag);
+            await (googleFakeIdx >= 0 && googleRemoteIdx > googleFakeIdx).Should().BeTrue();
 
-        var googleSvcbIdx = dnsRules.FindIndex(r =>
-            r.rule_set?.Contains("geosite-google") == true
-            && r.query_type?.SequenceEqual([64, 65]) == true
-            && r.action == "predefined"
-            && r.rcode == "NOERROR");
-        if (globalBlockBinding)
-        {
-            await googleSvcbIdx.Should().BeEqualTo(-1);
-        }
-        else
-        {
-            await (googleSvcbIdx > googleFakeIdx && googleSvcbIdx < googleRemoteIdx).Should().BeTrue();
-        }
-
-        // 2. Direct domain rule (geosite-cn): real direct-dns only, never FakeIP and never per-rule SVCB/HTTPS block
-        await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.server == Global.SingboxFakeDNSTag).Should().BeFalse();
-        await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.action == "predefined").Should().BeFalse();
-        await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.server == Global.SingboxDirectDNSTag).Should().BeTrue();
-
-        // 3. Unmatched fallback domains: FakeIP + SVCB/HTTPS block (with singbox_fakeip_filter exemption for STUN/NTP/LAN) only when final outbound is Proxy (!useDirectDns)
-        var catchAllFakeIdx = dnsRules.FindIndex(r =>
-            r.type == "logical"
-            && r.mode == "and"
-            && r.server == Global.SingboxFakeDNSTag
-            && r.rules?.Any(c => c.query_type?.SequenceEqual([1, 28]) == true) == true
-            && r.rules?.Any(c => c.invert == true && c.domain_keyword?.Contains("stun") == true) == true);
-        var catchAllSvcbIdx = dnsRules.FindIndex(r =>
-            r.type == "logical"
-            && r.mode == "and"
-            && r.action == "predefined"
-            && r.rcode == "NOERROR"
-            && r.rules?.Any(c => c.query_type?.SequenceEqual([64, 65]) == true) == true
-            && r.rules?.Any(c => c.invert == true && c.domain_keyword?.Contains("stun") == true) == true);
-
-        if (whitelistFinalProxy)
-        {
-            await (catchAllFakeIdx > googleRemoteIdx).Should().BeTrue();
-            if (!globalBlockBinding)
+            var googleSvcbIdx = dnsRules.FindIndex(r =>
+                r.rule_set?.Contains("geosite-google") == true
+                && r.query_type?.SequenceEqual([64, 65]) == true
+                && r.action == "predefined"
+                && r.rcode == "NOERROR");
+            if (globalBlockBinding)
             {
-                await (catchAllSvcbIdx > catchAllFakeIdx).Should().BeTrue();
+                await googleSvcbIdx.Should().BeEqualTo(-1);
+            }
+            else
+            {
+                await (googleSvcbIdx > googleFakeIdx && googleSvcbIdx < googleRemoteIdx).Should().BeTrue();
+            }
+
+            // 2. Direct domain rule (geosite-cn): real direct-dns only, never FakeIP and never per-rule SVCB/HTTPS block
+            await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.server == Global.SingboxFakeDNSTag).Should().BeFalse();
+            await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.action == "predefined").Should().BeFalse();
+            await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.server == Global.SingboxDirectDNSTag).Should().BeTrue();
+
+            // 3. Unmatched fallback domains when final outbound is Proxy (!useDirectDns):
+            //    (a) geosite-gfw local fast-path -> FakeIP (+ SVCB/HTTPS NOERROR)
+            //    (b) generic evaluate(direct-dns, 250ms) -> match_response + geoip-cn -> respond real IP
+            //    (c) catch-all FakeIP (+ SVCB/HTTPS NOERROR)
+            var gfwFastFakeIdx = dnsRules.FindIndex(r =>
+                r.rule_set?.Contains("geosite-gfw") == true
+                && r.server == Global.SingboxFakeDNSTag
+                && r.query_type?.SequenceEqual([1, 28]) == true);
+            var probeEvalIdx = dnsRules.FindIndex(r =>
+                r.action == "evaluate"
+                && r.tag == "selective-fakeip-direct-probe"
+                && r.server == Global.SingboxDirectDNSTag
+                && r.timeout == "250ms"
+                && r.query_type?.SequenceEqual([1, 28]) == true);
+            var probeRespondIdx = dnsRules.FindIndex(r =>
+                r.action == "respond"
+                && r.match_response == "selective-fakeip-direct-probe"
+                && r.rule_set?.Contains("geoip-cn") == true);
+            var catchAllFakeIdx = dnsRules.FindIndex(r =>
+                r.rule_set is null
+                && r.domain is null
+                && r.type is null
+                && r.server == Global.SingboxFakeDNSTag
+                && r.query_type?.SequenceEqual([1, 28]) == true);
+            var catchAllSvcbIdx = dnsRules.FindIndex(r =>
+                r.rule_set is null
+                && r.domain is null
+                && r.type is null
+                && r.query_type?.SequenceEqual([64, 65]) == true
+                && r.action == "predefined"
+                && r.rcode == "NOERROR");
+
+            if (whitelistFinalProxy)
+            {
+                await (gfwFastFakeIdx > googleRemoteIdx).Should().BeTrue();
+                await (probeEvalIdx > gfwFastFakeIdx).Should().BeTrue();
+                await (probeRespondIdx == probeEvalIdx + 1).Should().BeTrue();
+                await (catchAllFakeIdx > probeRespondIdx).Should().BeTrue();
+                await cfg.route.rule_set.Any(rs => rs.tag == "geoip-cn").Should().BeTrue();
+                await cfg.route.rule_set.Any(rs => rs.tag == "geosite-gfw" && rs.type == "local").Should().BeTrue();
+                if (!globalBlockBinding)
+                {
+                    await (catchAllSvcbIdx > catchAllFakeIdx).Should().BeTrue();
+                }
+            }
+            else
+            {
+                await gfwFastFakeIdx.Should().BeEqualTo(-1);
+                await probeEvalIdx.Should().BeEqualTo(-1);
+                await probeRespondIdx.Should().BeEqualTo(-1);
+                await catchAllFakeIdx.Should().BeEqualTo(-1);
+                if (!globalBlockBinding)
+                {
+                    await catchAllSvcbIdx.Should().BeEqualTo(-1);
+                }
             }
         }
-        else
+        finally
         {
-            await catchAllFakeIdx.Should().BeEqualTo(-1);
-            if (!globalBlockBinding)
+            if (Directory.Exists(tempSrssDir))
             {
-                await catchAllSvcbIdx.Should().BeEqualTo(-1);
+                Directory.Delete(tempSrssDir, recursive: true);
             }
         }
     }

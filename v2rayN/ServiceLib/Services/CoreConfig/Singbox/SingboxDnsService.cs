@@ -282,7 +282,42 @@ public partial class CoreConfigSingboxService
 
         if (simpleDnsItem.FakeIP == true && simpleDnsItem.GlobalFakeIp != false)
         {
-            AddFilteredCatchAllFakeIpRules();
+            var fakeipFilterRule =
+                JsonUtils.Deserialize<Rule4Sbox>(EmbedUtils.GetEmbedText(Global.SingboxFakeIPFilterFileName))!;
+            fakeipFilterRule.invert = true;
+            _coreConfig.dns.rules.Add(new()
+            {
+                server = Global.SingboxFakeDNSTag,
+                type = "logical",
+                mode = "and",
+                rewrite_ttl = 1,
+                rules =
+                [
+                    new()
+                    {
+                        query_type = [1, 28], // A and AAAA
+                    },
+                    fakeipFilterRule,
+                ],
+            });
+            if (simpleDnsItem.BlockBindingQuery != true)
+            {
+                _coreConfig.dns.rules.Add(new()
+                {
+                    type = "logical",
+                    mode = "and",
+                    action = "predefined",
+                    rcode = "NOERROR",
+                    rules =
+                    [
+                        new()
+                        {
+                            query_type = [64, 65], // SVCB and HTTPS
+                        },
+                        JsonUtils.DeepCopy(fakeipFilterRule),
+                    ],
+                });
+            }
         }
 
         if (simpleDnsItem.BlockAAAAQuery == true)
@@ -445,7 +480,86 @@ public partial class CoreConfigSingboxService
         var useDirectDns = UseDirectDns();
         if ((!useDirectDns) && simpleDnsItem.FakeIP == true && simpleDnsItem.GlobalFakeIp == false)
         {
-            AddFilteredCatchAllFakeIpRules();
+            var canUseDnsEvaluate = context.CoreVersion.Equals(SemanticVersion.Zero)
+                                    || context.CoreVersion >= new SemanticVersion(1, 14, 0);
+            var directGeoIpRegions = rules
+                .Where(it => it.Enabled && it.RuleType != ERuleType.DNS && it.OutboundTag == Global.DirectTag && it.Ip is { Count: > 0 })
+                .SelectMany(it => it.Ip!)
+                .Where(ip => ip.StartsWith(Global.GeoIPPrefix, StringComparison.OrdinalIgnoreCase))
+                .Select(ip => ip[Global.GeoIPPrefix.Length..].Trim())
+                .Where(r => !string.IsNullOrEmpty(r) && !string.Equals(r, "private", StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (canUseDnsEvaluate && directGeoIpRegions.Count > 0 && directDnsList.Count > 0)
+            {
+                // 1. Known GFW-blocked domains fast-path (0ms FakeIP without touching domestic DNS when local srs is available)
+                var localSrss = context.LinuxTunOptions?.LocalSrssDir ?? Utils.GetBinPath("srss");
+                var localBlockedGeosites = new List<string>(2);
+                if (SrsFileHelper.TryGetManagedSrsPath(localSrss, "geosite-gfw", out var gfwPath) && File.Exists(gfwPath))
+                {
+                    localBlockedGeosites.Add("gfw");
+                }
+                if (SrsFileHelper.TryGetManagedSrsPath(localSrss, "geosite-greatfire", out var gfPath) && File.Exists(gfPath))
+                {
+                    localBlockedGeosites.Add("greatfire");
+                }
+                if (localBlockedGeosites.Count > 0)
+                {
+                    _coreConfig.dns.rules.Add(new()
+                    {
+                        geosite = [.. localBlockedGeosites],
+                        server = Global.SingboxFakeDNSTag,
+                        query_type = [1, 28], // A and AAAA
+                        rewrite_ttl = 1,
+                    });
+                    if (simpleDnsItem.BlockBindingQuery != true)
+                    {
+                        _coreConfig.dns.rules.Add(new()
+                        {
+                            geosite = [.. localBlockedGeosites],
+                            query_type = [64, 65], // SVCB and HTTPS
+                            action = "predefined",
+                            rcode = "NOERROR",
+                        });
+                    }
+                }
+
+                // 2. Generic unlisted / GeoDNS domain probe (Steam CDN, Microsoft/Xbox, Epic, Battle.net, future domestic sites):
+                //    evaluate on direct-dns (250ms cap) -> if returned IP is in direct geoip (e.g. geoip-cn), return real IP for kernel bypass;
+                //    otherwise discard and fall through to FakeIP below.
+                const string probeTag = "selective-fakeip-direct-probe";
+                _coreConfig.dns.rules.Add(new()
+                {
+                    query_type = [1, 28], // A and AAAA
+                    action = "evaluate",
+                    server = directDnsList[0].tag,
+                    tag = probeTag,
+                    timeout = "250ms",
+                });
+                _coreConfig.dns.rules.Add(new()
+                {
+                    match_response = probeTag,
+                    geoip = directGeoIpRegions,
+                    action = "respond",
+                });
+            }
+
+            _coreConfig.dns.rules.Add(new()
+            {
+                server = Global.SingboxFakeDNSTag,
+                query_type = [1, 28], // A and AAAA
+                rewrite_ttl = 1,
+            });
+            if (simpleDnsItem.BlockBindingQuery != true)
+            {
+                _coreConfig.dns.rules.Add(new()
+                {
+                    query_type = [64, 65], // SVCB and HTTPS
+                    action = "predefined",
+                    rcode = "NOERROR",
+                });
+            }
         }
         var tempRuleItem = new RulesItem
         {
@@ -519,48 +633,6 @@ public partial class CoreConfigSingboxService
             {
                 var ruleList = BuildMultiRules(rule, item, dnsList);
                 _coreConfig.dns.rules.AddRange(ruleList);
-            }
-        }
-
-        void AddFilteredCatchAllFakeIpRules()
-        {
-            var fakeipFilterRule =
-                JsonUtils.Deserialize<Rule4Sbox>(EmbedUtils.GetEmbedText(Global.SingboxFakeIPFilterFileName))!;
-            fakeipFilterRule.invert = true;
-
-            _coreConfig.dns.rules.Add(new()
-            {
-                server = Global.SingboxFakeDNSTag,
-                type = "logical",
-                mode = "and",
-                rewrite_ttl = 1,
-                rules =
-                [
-                    new()
-                    {
-                        query_type = [1, 28], // A and AAAA
-                    },
-                    fakeipFilterRule,
-                ],
-            });
-
-            if (simpleDnsItem.BlockBindingQuery != true)
-            {
-                _coreConfig.dns.rules.Add(new()
-                {
-                    type = "logical",
-                    mode = "and",
-                    action = "predefined",
-                    rcode = "NOERROR",
-                    rules =
-                    [
-                        new()
-                        {
-                            query_type = [64, 65], // SVCB and HTTPS
-                        },
-                        JsonUtils.DeepCopy(fakeipFilterRule),
-                    ],
-                });
             }
         }
     }

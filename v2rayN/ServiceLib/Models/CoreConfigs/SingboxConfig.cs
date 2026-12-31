@@ -99,6 +99,7 @@ public class Rule4Sbox
     public List<string>? preferred_by { get; set; }
     public string? match_response { get; set; } // or bool
     public string? tag { get; set; }
+    public string? timeout { get; set; }
     public bool? race { get; set; }
     public bool? speculative { get; set; }
     public bool? route_only { get; set; }
