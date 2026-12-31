@@ -150,6 +150,7 @@ public class TunModeItem
     public string IPv4Address { get; set; }
     public string IPv6Address { get; set; }
     public bool AutoRedirect { get; set; } = false;
+    public bool AutoBypassDirectRules { get; set; } = true;
     public List<string>? IncludeInterface { get; set; }
     public List<string>? IncludeMacAddress { get; set; }
     public List<string>? RouteExcludeAddressSet { get; set; }

@@ -102,6 +102,8 @@ public class Rule4Sbox
     public bool? race { get; set; }
     public bool? speculative { get; set; }
     public bool? route_only { get; set; }
+    public string? override_address { get; set; }
+    public int? override_port { get; set; }
 }
 
 public class Inbound4Sbox

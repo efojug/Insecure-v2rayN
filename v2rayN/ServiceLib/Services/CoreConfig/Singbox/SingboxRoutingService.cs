@@ -246,6 +246,7 @@ public partial class CoreConfigSingboxService
                 _coreConfig.route.rules.Add(resolveRule);
             }
 
+            var autoBypassCandidates = new HashSet<Rule4Sbox>(ReferenceEqualityComparer.Instance);
             var sniffingEnabled = _config.Inbound.First().SniffingEnabled;
             if (sniffingEnabled)
             {
@@ -264,7 +265,11 @@ public partial class CoreConfigSingboxService
                     {
                         break;
                     }
-                    GenRoutingUserRule(rule, outboundTag);
+                    var preRule = GenRoutingUserRule(rule, outboundTag);
+                    if (preRule != null)
+                    {
+                        autoBypassCandidates.Add(preRule);
+                    }
                     if (mayBeIncomplete)
                     {
                         hasIncompleteRule = true;
@@ -292,7 +297,11 @@ public partial class CoreConfigSingboxService
             var ipRules = new List<RulesItem>();
             foreach (var rule in routingRules)
             {
-                GenRoutingUserRule(rule);
+                var emittedRule = GenRoutingUserRule(rule);
+                if (emittedRule != null)
+                {
+                    autoBypassCandidates.Add(emittedRule);
+                }
 
                 if (rule.Ip?.Count > 0)
                 {
@@ -321,11 +330,534 @@ public partial class CoreConfigSingboxService
             {
                 _coreConfig.route.final = GenRoutingUserRuleOutbound(finalOutboundTag);
             }
+
+            OptimizeLinuxDirectRulesToKernelBypass(autoBypassCandidates);
         }
         catch (Exception ex)
         {
             Logging.SaveLog(_tag, ex);
         }
+    }
+
+    private void OptimizeLinuxDirectRulesToKernelBypass(HashSet<Rule4Sbox> candidateUserRules)
+    {
+        if (context.LinuxTunOptions is not { AutoBypassDirectRules: true }
+            || candidateUserRules.Count == 0
+            || _coreConfig.route?.rules is not { Count: > 0 } routeRules)
+        {
+            return;
+        }
+
+        var fakeIpActive = TryCollectActiveFakeIpNetworks(out var fakeIpNetworks);
+        ClassifyCustomRulesetsForAutoBypass(
+            context.RoutingItem,
+            fakeIpActive,
+            fakeIpNetworks,
+            out var pureIpCustomTags,
+            out var nonPureIpCustomTags);
+
+        foreach (var rule in routeRules)
+        {
+            if (!candidateUserRules.Contains(rule))
+            {
+                continue;
+            }
+
+            if (rule.action is not (null or "route")
+                || !string.Equals(rule.outbound, Global.DirectTag, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (!IsEligiblePureIpBypassRuleTree(
+                    rule,
+                    isRoot: true,
+                    fakeIpActive,
+                    fakeIpNetworks,
+                    pureIpCustomTags,
+                    nonPureIpCustomTags,
+                    out var hasPositiveIpCondition)
+                || !hasPositiveIpCondition)
+            {
+                continue;
+            }
+
+            // Preserve original rule position, all match conditions, and outbound=direct fallback.
+            rule.action = "bypass";
+            rule.outbound = Global.DirectTag;
+        }
+    }
+
+    private bool IsEligiblePureIpBypassRuleTree(
+        Rule4Sbox node,
+        bool isRoot,
+        bool fakeIpActive,
+        List<IPNetwork> fakeIpNetworks,
+        HashSet<string> pureIpCustomTags,
+        HashSet<string> nonPureIpCustomTags,
+        out bool hasPositiveIpCondition)
+    {
+        hasPositiveIpCondition = false;
+
+        if (!isRoot && (node.action is not null || node.outbound is not null))
+        {
+            return false;
+        }
+
+        // Skip negated rules, domain/L7-sniff/process conditions, DNS, and destination/option rewrite rules.
+        if (node.invert == true
+            || node.domain is { Count: > 0 }
+            || node.domain_suffix is { Count: > 0 }
+            || node.domain_keyword is { Count: > 0 }
+            || node.domain_regex is { Count: > 0 }
+            || node.protocol is { Count: > 0 }
+            || node.process_name is { Count: > 0 }
+            || node.process_path is { Count: > 0 }
+            || !string.IsNullOrEmpty(node.override_address)
+            || node.override_port is not null
+            || node.server is not null
+            || node.tls_fragment is not null
+            || node.sniffer is { Count: > 0 }
+            || node.strategy is not null
+            || node.client_subnet is not null
+            || node.rewrite_ttl is not null
+            || node.rcode is not null
+            || node.query_type is { Count: > 0 }
+            || node.answer is { Count: > 0 }
+            || node.ns is { Count: > 0 }
+            || node.extra is { Count: > 0 }
+            || node.method is not null
+            || node.route_only is not null)
+        {
+            return false;
+        }
+
+        // auto_redirect only intercepts TCP and UDP; skip ICMP or non-TCP/UDP transport rules.
+        if (node.network is { Count: > 0 })
+        {
+            foreach (var net in node.network)
+            {
+                if (!string.Equals(net, "tcp", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(net, "udp", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+        }
+
+        // Skip DNS port 53 (both single port and port ranges).
+        if (node.port?.Contains(53) == true
+            || node.source_port == 53
+            || PortRangesCoverPort(node.port_range, 53)
+            || PortRangesCoverPort(node.source_port_range, 53))
+        {
+            return false;
+        }
+
+        if (string.Equals(node.type, "logical", StringComparison.OrdinalIgnoreCase))
+        {
+            if (node.rules is not { Count: > 0 }
+                || (!string.Equals(node.mode, "and", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(node.mode, "or", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            var isOr = string.Equals(node.mode, "or", StringComparison.OrdinalIgnoreCase);
+            var anyChildHasIp = false;
+            var allChildrenHaveIp = true;
+
+            foreach (var child in node.rules)
+            {
+                if (!IsEligiblePureIpBypassRuleTree(
+                        child,
+                        isRoot: false,
+                        fakeIpActive,
+                        fakeIpNetworks,
+                        pureIpCustomTags,
+                        nonPureIpCustomTags,
+                        out var childHasIp))
+                {
+                    return false;
+                }
+
+                anyChildHasIp |= childHasIp;
+                allChildrenHaveIp &= childHasIp;
+            }
+
+            hasPositiveIpCondition = isOr ? allChildrenHaveIp : anyChildHasIp;
+            return hasPositiveIpCondition;
+        }
+
+        if (node.type is not (null or "default"))
+        {
+            return false;
+        }
+
+        // geosite-* is only eligible if explicitly backed by a verified pure-IP custom rule-set.
+        if (node.geosite is { Count: > 0 })
+        {
+            foreach (var gs in node.geosite)
+            {
+                var tag = $"geosite-{gs}";
+                if (!pureIpCustomTags.Contains(tag))
+                {
+                    return false;
+                }
+                hasPositiveIpCondition = true;
+            }
+        }
+
+        if (node.geoip is { Count: > 0 })
+        {
+            foreach (var gi in node.geoip)
+            {
+                if (string.IsNullOrWhiteSpace(gi))
+                {
+                    return false;
+                }
+                if (fakeIpActive && string.Equals(gi, "private", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                var tag = $"geoip-{gi}";
+                if (nonPureIpCustomTags.Contains(tag))
+                {
+                    return false;
+                }
+                hasPositiveIpCondition = true;
+            }
+        }
+
+        if (node.rule_set is { Count: > 0 })
+        {
+            foreach (var tag in node.rule_set)
+            {
+                if (string.IsNullOrWhiteSpace(tag))
+                {
+                    return false;
+                }
+                if (fakeIpActive && string.Equals(tag, "geoip-private", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                if (nonPureIpCustomTags.Contains(tag))
+                {
+                    return false;
+                }
+                if (!pureIpCustomTags.Contains(tag)
+                    && !tag.StartsWith("geoip-", StringComparison.OrdinalIgnoreCase)
+                    && context.LinuxTunOptions?.VerifiedExcludeRulesets?.ContainsKey(tag) != true)
+                {
+                    return false;
+                }
+                hasPositiveIpCondition = true;
+            }
+        }
+
+        if (node.ip_is_private == true)
+        {
+            if (fakeIpActive)
+            {
+                return false;
+            }
+            hasPositiveIpCondition = true;
+        }
+
+        if (node.source_ip_is_private == true)
+        {
+            hasPositiveIpCondition = true;
+        }
+
+        if (node.ip_cidr is { Count: > 0 })
+        {
+            foreach (var rawCidr in node.ip_cidr)
+            {
+                if (!LinuxTunValidator.TryParseStrictCidr(rawCidr?.Trim(), allowWildcard: false, out var canonical, out _))
+                {
+                    return false;
+                }
+                if (fakeIpActive
+                    && IPNetwork.TryParse(canonical, out var cidrNet)
+                    && fakeIpNetworks.Any(fk => IpNetworksOverlap(cidrNet, fk)))
+                {
+                    return false;
+                }
+            }
+            hasPositiveIpCondition = true;
+        }
+
+        if (node.source_ip_cidr is { Count: > 0 })
+        {
+            foreach (var rawSrc in node.source_ip_cidr)
+            {
+                if (!LinuxTunValidator.TryParseStrictCidr(rawSrc?.Trim(), allowWildcard: false, out _, out _))
+                {
+                    return false;
+                }
+            }
+            hasPositiveIpCondition = true;
+        }
+
+        return true;
+    }
+
+    private bool TryCollectActiveFakeIpNetworks(out List<IPNetwork> networks)
+    {
+        networks = [];
+
+        if (context.RawDnsItem is { Enabled: true } rawDns && !string.IsNullOrWhiteSpace(rawDns.TunDNS.NullIfEmpty() ?? rawDns.NormalDNS))
+        {
+            var rawText = context.IsTunEnabled && !string.IsNullOrWhiteSpace(rawDns.TunDNS)
+                ? rawDns.TunDNS
+                : rawDns.NormalDNS;
+            if (!string.IsNullOrWhiteSpace(rawText)
+                && rawText.Contains("fakeip", StringComparison.OrdinalIgnoreCase))
+            {
+                if (IPNetwork.TryParse(Global.FakeIPRanges.First(), out var defV4))
+                {
+                    networks.Add(defV4);
+                }
+                if (IPNetwork.TryParse(Global.FakeIPv6Ranges.First(), out var defV6))
+                {
+                    networks.Add(defV6);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        if (context.SimpleDnsItem?.FakeIP != true)
+        {
+            return false;
+        }
+
+        var v4Range = context.SimpleDnsItem.FakeIPRange.NullIfEmpty() ?? Global.FakeIPRanges.First();
+        if (IPNetwork.TryParse(v4Range, out var v4Net))
+        {
+            networks.Add(v4Net);
+        }
+
+        if (context.SimpleDnsItem.FakeIPv6 == true && context.SimpleDnsItem.BlockAAAAQuery != true)
+        {
+            if (FakeIPUtils.TryParseIPv6Range(context.SimpleDnsItem.FakeIPv6Range, out var v6Range, out _)
+                && IPNetwork.TryParse(v6Range, out var v6Net))
+            {
+                networks.Add(v6Net);
+            }
+        }
+
+        return true;
+    }
+
+    private void ClassifyCustomRulesetsForAutoBypass(
+        RoutingItem? routingItem,
+        bool fakeIpActive,
+        List<IPNetwork> fakeIpNetworks,
+        out HashSet<string> pureIpCustomTags,
+        out HashSet<string> nonPureIpCustomTags)
+    {
+        pureIpCustomTags = new HashSet<string>(StringComparer.Ordinal);
+        nonPureIpCustomTags = new HashSet<string>(StringComparer.Ordinal);
+
+        if (context.LinuxTunOptions?.VerifiedExcludeRulesets is { Count: > 0 } verifiedMap)
+        {
+            foreach (var tag in verifiedMap.Keys)
+            {
+                pureIpCustomTags.Add(tag);
+            }
+        }
+
+        if (routingItem is null || routingItem.CustomRulesetPath4Singbox.IsNullOrEmpty())
+        {
+            return;
+        }
+
+        try
+        {
+            var rawPath = routingItem.CustomRulesetPath4Singbox;
+            var content = File.Exists(rawPath)
+                ? File.ReadAllText(rawPath)
+                : (File.Exists(Utils.GetConfigPath(rawPath))
+                    ? File.ReadAllText(Utils.GetConfigPath(rawPath))
+                    : EmbedUtils.LoadResource(rawPath));
+
+            if (string.IsNullOrWhiteSpace(content) || JsonNode.Parse(content) is not JsonArray arr)
+            {
+                return;
+            }
+
+            foreach (var entry in arr.OfType<JsonObject>())
+            {
+                _ = entry.Count;
+                if (entry["tag"] is not JsonValue tv || tv.GetValueKind() != JsonValueKind.String || !tv.TryGetValue<string>(out var rawTag))
+                {
+                    continue;
+                }
+                var tag = rawTag?.Trim();
+                if (string.IsNullOrEmpty(tag))
+                {
+                    continue;
+                }
+
+                var rsType = entry["type"] is JsonValue typeVal && typeVal.GetValueKind() == JsonValueKind.String && typeVal.TryGetValue<string>(out var ts)
+                    ? ts?.Trim()
+                    : null;
+
+                var isPureIp = false;
+                if (string.Equals(rsType, "inline", StringComparison.OrdinalIgnoreCase))
+                {
+                    isPureIp = IsCustomRulesJsonArrayEligibleForBypass(entry["rules"], fakeIpActive, fakeIpNetworks);
+                }
+                else if (string.Equals(rsType, "local", StringComparison.OrdinalIgnoreCase))
+                {
+                    var fmt = entry["format"] is JsonValue fv && fv.GetValueKind() == JsonValueKind.String && fv.TryGetValue<string>(out var fs)
+                        ? fs?.Trim().ToLowerInvariant()
+                        : null;
+                    var pathStr = entry["path"] is JsonValue pv && pv.GetValueKind() == JsonValueKind.String && pv.TryGetValue<string>(out var ps)
+                        ? ps?.Trim()
+                        : null;
+                    var resolved = TryResolveCustomLocalFile(pathStr);
+                    if (!string.IsNullOrEmpty(resolved))
+                    {
+                        if (fmt == "source")
+                        {
+                            var rootObj = JsonNode.Parse(File.ReadAllText(resolved)) as JsonObject;
+                            isPureIp = rootObj is not null && IsCustomRulesJsonArrayEligibleForBypass(rootObj["rules"], fakeIpActive, fakeIpNetworks);
+                        }
+                        else if (fmt == "binary")
+                        {
+                            if (pureIpCustomTags.Contains(tag))
+                            {
+                                isPureIp = true;
+                            }
+                            else if (tag.StartsWith("geoip-", StringComparison.OrdinalIgnoreCase))
+                            {
+                                isPureIp = !(fakeIpActive && string.Equals(tag, "geoip-private", StringComparison.OrdinalIgnoreCase));
+                            }
+                            else
+                            {
+                                isPureIp = !fakeIpActive && LinuxTunValidator.TryCheckPureIpBinarySrsWithInstalledSingbox(resolved);
+                            }
+                        }
+                    }
+                }
+                else if (string.Equals(rsType, "remote", StringComparison.OrdinalIgnoreCase))
+                {
+                    isPureIp = tag.StartsWith("geoip-", StringComparison.OrdinalIgnoreCase)
+                               && !(fakeIpActive && string.Equals(tag, "geoip-private", StringComparison.OrdinalIgnoreCase));
+                }
+
+                if (isPureIp)
+                {
+                    pureIpCustomTags.Add(tag);
+                    nonPureIpCustomTags.Remove(tag);
+                }
+                else
+                {
+                    nonPureIpCustomTags.Add(tag);
+                    pureIpCustomTags.Remove(tag);
+                }
+            }
+        }
+        catch
+        {
+            // Malformed custom rule-set JSON is reported by validator; conservatively skip unclassified overrides.
+        }
+    }
+
+    private bool IsCustomRulesJsonArrayEligibleForBypass(JsonNode? rulesNode, bool fakeIpActive, List<IPNetwork> fakeIpNetworks)
+    {
+        if (rulesNode is not JsonArray arr || arr.Count == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            var rules = JsonUtils.Deserialize<List<Rule4Sbox>>(arr.ToJsonString());
+            if (rules is not { Count: > 0 })
+            {
+                return false;
+            }
+
+            var emptySet = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var r in rules)
+            {
+                if (!IsEligiblePureIpBypassRuleTree(r, isRoot: false, fakeIpActive, fakeIpNetworks, emptySet, emptySet, out var hasIp)
+                    || !hasIp)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? TryResolveCustomLocalFile(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath) || rawPath.Contains('\0'))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (Path.IsPathRooted(rawPath))
+            {
+                var full = Path.GetFullPath(rawPath);
+                return File.Exists(full) ? full : null;
+            }
+
+            foreach (var candidate in new[] { Utils.GetConfigPath(rawPath), Utils.GetBinConfigPath(rawPath), rawPath })
+            {
+                var full = Path.GetFullPath(candidate);
+                if (File.Exists(full))
+                {
+                    return full;
+                }
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static bool PortRangesCoverPort(List<string>? ranges, int targetPort)
+    {
+        if (ranges is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        foreach (var raw in ranges)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+            var parts = raw.Split([':', '-']);
+            if (parts.Length == 2
+                && int.TryParse(parts[0], out var s)
+                && int.TryParse(parts[1], out var e)
+                && targetPort >= s
+                && targetPort <= e)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IpNetworksOverlap(IPNetwork a, IPNetwork b)
+    {
+        return a.BaseAddress.AddressFamily == b.BaseAddress.AddressFamily
+               && (a.Contains(b.BaseAddress) || b.Contains(a.BaseAddress));
     }
 
     private static string ToSingleAddressPrefix(string address)

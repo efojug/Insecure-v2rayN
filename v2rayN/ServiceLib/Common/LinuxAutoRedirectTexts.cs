@@ -14,6 +14,14 @@ public static class LinuxAutoRedirectTexts
         IsZh ? "使用 nftables 自动重定向流量（仅 sing-box 主核心且开启 AutoRoute 时生效）"
              : "Redirect traffic via nftables (effective only on Linux with sing-box main core and AutoRoute enabled)";
 
+    public static string TbTunAutoBypassDirect =>
+        IsZh ? "自动将符合条件的 Direct 规则优化为内核直通"
+             : "Auto-optimize eligible Direct rules to kernel bypass";
+
+    public static string TbTunAutoBypassDirectTip =>
+        IsZh ? "自动将路由表中的纯 IP / 纯 IP 规则集 Direct 规则转换为 action=bypass（保留 outbound=direct 回退，无需手写游戏端口或单独维护 bypass 规则集）"
+             : "Automatically convert eligible pure-IP and pure-IP rule-set Direct rules to action=bypass while keeping outbound=direct as fallback";
+
     public static string TbTunIncludeInterface =>
         IsZh ? "接管网卡列表 (include_interface)" : "Include Interfaces (include_interface)";
 

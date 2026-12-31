@@ -977,7 +977,7 @@
                         Margin="{StaticResource Margin4}"
                         ColumnDefinitions="Auto,Auto,*"
                         DockPanel.Dock="Top"
-                        RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto">
+                        RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto">
 
                         <TextBlock
                             Grid.Row="1"
@@ -1176,10 +1176,33 @@
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
                             IsVisible="{Binding BlIsLinux}"
+                            Text="{x:Static common:LinuxAutoRedirectTexts.TbTunAutoBypassDirect}" />
+                        <ToggleSwitch
+                            x:Name="togTunAutoBypassDirect"
+                            Grid.Row="14"
+                            Grid.Column="1"
+                            Margin="{StaticResource Margin4}"
+                            HorizontalAlignment="Left"
+                            IsVisible="{Binding BlIsLinux}" />
+                        <TextBlock
+                            Grid.Row="14"
+                            Grid.Column="2"
+                            Margin="{StaticResource Margin4}"
+                            VerticalAlignment="Center"
+                            IsVisible="{Binding BlIsLinux}"
+                            Text="{x:Static common:LinuxAutoRedirectTexts.TbTunAutoBypassDirectTip}"
+                            TextWrapping="Wrap" />
+
+                        <TextBlock
+                            Grid.Row="15"
+                            Grid.Column="0"
+                            Margin="{StaticResource Margin4}"
+                            VerticalAlignment="Center"
+                            IsVisible="{Binding BlIsLinux}"
                             Text="{x:Static common:LinuxAutoRedirectTexts.TbTunIncludeInterface}" />
                         <TextBox
                             x:Name="txtTunIncludeInterface"
-                            Grid.Row="14"
+                            Grid.Row="15"
                             Grid.Column="1"
                             Width="200"
                             Margin="{StaticResource Margin4}"
@@ -1187,7 +1210,7 @@
                             IsVisible="{Binding BlIsLinux}"
                             PlaceholderText="lo,br0" />
                         <TextBlock
-                            Grid.Row="14"
+                            Grid.Row="15"
                             Grid.Column="2"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
@@ -1196,7 +1219,7 @@
                             TextWrapping="Wrap" />
 
                         <TextBlock
-                            Grid.Row="15"
+                            Grid.Row="16"
                             Grid.Column="0"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
@@ -1204,7 +1227,7 @@
                             Text="{x:Static common:LinuxAutoRedirectTexts.TbTunIncludeMacAddress}" />
                         <TextBox
                             x:Name="txtTunIncludeMacAddress"
-                            Grid.Row="15"
+                            Grid.Row="16"
                             Grid.Column="1"
                             Width="200"
                             Margin="{StaticResource Margin4}"
@@ -1212,7 +1235,7 @@
                             IsVisible="{Binding BlIsLinux}"
                             PlaceholderText="02:00:00:00:00:01" />
                         <TextBlock
-                            Grid.Row="15"
+                            Grid.Row="16"
                             Grid.Column="2"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
@@ -1221,7 +1244,7 @@
                             TextWrapping="Wrap" />
 
                         <TextBlock
-                            Grid.Row="16"
+                            Grid.Row="17"
                             Grid.Column="0"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
@@ -1229,14 +1252,14 @@
                             Text="{x:Static common:LinuxAutoRedirectTexts.TbTunRouteExcludeAddressSet}" />
                         <TextBox
                             x:Name="txtTunRouteExcludeAddressSet"
-                            Grid.Row="16"
+                            Grid.Row="17"
                             Grid.Column="1"
                             Width="200"
                             Margin="{StaticResource Margin4}"
                             HorizontalAlignment="Left"
                             IsVisible="{Binding BlIsLinux}" />
                         <TextBlock
-                            Grid.Row="16"
+                            Grid.Row="17"
                             Grid.Column="2"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
@@ -1245,7 +1268,7 @@
                             TextWrapping="Wrap" />
 
                         <TextBlock
-                            Grid.Row="17"
+                            Grid.Row="18"
                             Grid.Column="0"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
@@ -1253,7 +1276,7 @@
                             Text="{x:Static common:LinuxAutoRedirectTexts.TbTunPreMatchBypass}" />
                         <TextBox
                             x:Name="txtTunPreMatchBypass"
-                            Grid.Row="17"
+                            Grid.Row="18"
                             Grid.Column="1"
                             Width="260"
                             Margin="{StaticResource Margin4}"
@@ -1264,7 +1287,7 @@
                             PlaceholderText="udp|198.51.100.0/24|27000-27100"
                             TextWrapping="Wrap" />
                         <TextBlock
-                            Grid.Row="17"
+                            Grid.Row="18"
                             Grid.Column="2"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
@@ -1273,7 +1296,7 @@
                             TextWrapping="Wrap" />
 
                         <TextBlock
-                            Grid.Row="18"
+                            Grid.Row="19"
                             Grid.Column="0"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
@@ -1281,7 +1304,7 @@
                             Text="{x:Static common:LinuxAutoRedirectTexts.TbTunBridgeNotifySocket}" />
                         <TextBox
                             x:Name="txtTunBridgeNotifySocket"
-                            Grid.Row="18"
+                            Grid.Row="19"
                             Grid.Column="1"
                             Width="260"
                             Margin="{StaticResource Margin4}"
@@ -1289,7 +1312,7 @@
                             IsVisible="{Binding BlIsLinux}"
                             PlaceholderText="/run/v2rayn-bridge/notify.sock" />
                         <TextBlock
-                            Grid.Row="18"
+                            Grid.Row="19"
                             Grid.Column="2"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
@@ -1298,14 +1321,14 @@
                             TextWrapping="Wrap" />
 
                         <TextBlock
-                            Grid.Row="19"
+                            Grid.Row="20"
                             Grid.Column="0"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"
                             IsVisible="{Binding BlIsLinux}"
                             Text="{x:Static common:LinuxAutoRedirectTexts.TbLinuxTunService}" />
                         <StackPanel
-                            Grid.Row="19"
+                            Grid.Row="20"
                             Grid.Column="1"
                             Margin="{StaticResource Margin4}"
                             HorizontalAlignment="Left"
@@ -1320,7 +1343,7 @@
                                 Content="{x:Static common:LinuxAutoRedirectTexts.BtnInstallOrRepairTunService}" />
                         </StackPanel>
                         <TextBlock
-                            Grid.Row="19"
+                            Grid.Row="20"
                             Grid.Column="2"
                             Margin="{StaticResource Margin4}"
                             VerticalAlignment="Center"

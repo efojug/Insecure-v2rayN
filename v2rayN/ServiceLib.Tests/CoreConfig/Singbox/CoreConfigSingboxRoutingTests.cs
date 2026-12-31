@@ -962,6 +962,309 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
         }
     }
 
+    [Test]
+    public async Task GenerateClientConfigContent_AutoBypassDirectRules_ShouldConvertEligiblePureIpAndIpRulesetsInPlaceAndSkipProtectedDnsDomainAndPostResolve()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"v2rayn-autobypass-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var customRulesetFile = Path.Combine(tempDir, "custom-autobypass-rulesets.json");
+            await File.WriteAllTextAsync(customRulesetFile, """
+                [
+                  {
+                    "tag": "geosite-custom-pureip",
+                    "type": "inline",
+                    "rules": [
+                      { "ip_cidr": ["198.51.100.128/25"] }
+                    ]
+                  },
+                  {
+                    "tag": "geoip-custom-with-domain",
+                    "type": "inline",
+                    "rules": [
+                      { "domain_suffix": ["example.com"] }
+                    ]
+                  }
+                ]
+                """);
+
+            var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            await config.TunModeItem.AutoBypassDirectRules.Should().BeTrue(); // Enabled by default
+            config.TunModeItem.EnableTun = true;
+            config.TunModeItem.AutoRoute = true;
+            config.TunModeItem.AutoRedirect = true;
+            config.TunModeItem.IcmpRouting = "direct";
+            CoreConfigTestFactory.BindAppManagerConfig(config);
+
+            var routingItem = new RoutingItem
+            {
+                Id = "r-auto-bypass",
+                Remarks = "auto-bypass",
+                CustomRulesetPath4Singbox = customRulesetFile,
+                DomainStrategy = Global.IPIfNonMatch,
+                DomainStrategy4Singbox = string.Empty,
+                RuleSet = JsonUtils.Serialize(new List<RulesItem>
+                {
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        Remarks = "private-lan-ip",
+                        OutboundTag = Global.DirectTag,
+                        Ip = ["geoip:private"],
+                    },
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        Remarks = "game-subnet-no-manual-ports",
+                        OutboundTag = Global.DirectTag,
+                        Ip = ["198.51.100.0/25"],
+                    },
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        Remarks = "dns-53-direct-must-skip",
+                        OutboundTag = Global.DirectTag,
+                        Ip = ["1.1.1.1/32"],
+                        Port = "53",
+                    },
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        Remarks = "google-domain-proxy",
+                        OutboundTag = Global.ProxyTag,
+                        Domain = ["geosite:google"],
+                    },
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        Remarks = "cn-ip-ruleset-after-google",
+                        OutboundTag = Global.DirectTag,
+                        Ip = ["geoip:cn"],
+                    },
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        Remarks = "custom-pureip-ruleset",
+                        OutboundTag = Global.DirectTag,
+                        Domain = ["geosite:custom-pureip"],
+                    },
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        Remarks = "custom-mixed-domain-ruleset-must-skip",
+                        OutboundTag = Global.DirectTag,
+                        Ip = ["geoip:custom-with-domain"],
+                    },
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        Remarks = "cn-domain-must-skip",
+                        OutboundTag = Global.DirectTag,
+                        Domain = ["geosite:cn"],
+                    },
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        Remarks = "process-rule-must-skip",
+                        OutboundTag = Global.DirectTag,
+                        Ip = ["203.0.113.9/32"],
+                        Process = ["curl"],
+                    },
+                }),
+            };
+
+            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-ab", "ab");
+            var baseCtx = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+            {
+                IsLinux = true,
+                IsWindows = false,
+                IsTunEnabled = true,
+                RoutingItem = routingItem,
+                ProtectCoreTypeList = [ECoreType.sing_box],
+            };
+            var validator = NodeValidatorResult.Empty();
+            var ctx = LinuxTunValidator.ValidateAndBuildSnapshot(
+                baseCtx,
+                validator,
+                hasIndependentPreCore: false,
+                singboxVersionOverride: new Version(1, 14, 12),
+                localSrssDirOverride: tempDir);
+            await validator.Success.Should().BeTrue().Because(string.Join("; ", validator.Errors));
+
+            var gen = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
+            await gen.Success.Should().BeTrue().Because(gen.Msg);
+            var cfg = JsonUtils.Deserialize<SingboxConfig>(gen.Data!.ToString())!;
+            var rules = cfg.route.rules;
+
+            var sniffIdx = rules.FindIndex(r => r.action == "sniff");
+            var resolveIdx = rules.FindLastIndex(r => r.action == "resolve");
+            await (sniffIdx > 0 && resolveIdx > sniffIdx).Should().BeTrue();
+
+            // 1. Pre-sniff hoisted pure-IP direct rules (private LAN + game subnet) -> action=bypass + outbound=direct fallback
+            var preSniffPrivate = rules.Take(sniffIdx).Single(r => r.ip_is_private == true);
+            await preSniffPrivate.action.Should().BeEqualTo("bypass");
+            await preSniffPrivate.outbound.Should().BeEqualTo(Global.DirectTag);
+
+            var preSniffGame = rules.Take(sniffIdx).Single(r => r.ip_cidr?.Contains("198.51.100.0/25") == true);
+            await preSniffGame.action.Should().BeEqualTo("bypass");
+            await preSniffGame.outbound.Should().BeEqualTo(Global.DirectTag);
+
+            // 2. Main routing table order preserved: geoip-cn stays AFTER geosite-google and converts to action=bypass + outbound=direct
+            var mainRules = rules.Skip(sniffIdx + 1).Take(resolveIdx - sniffIdx - 1).ToList();
+            var googleIdx = mainRules.FindIndex(r => r.rule_set?.Contains("geosite-google") == true);
+            var cnIpIdx = mainRules.FindIndex(r => r.rule_set?.Contains("geoip-cn") == true);
+            await (googleIdx >= 0 && cnIpIdx > googleIdx).Should().BeTrue();
+            await mainRules[cnIpIdx].action.Should().BeEqualTo("bypass");
+            await mainRules[cnIpIdx].outbound.Should().BeEqualTo(Global.DirectTag);
+
+            var customPureIpRule = mainRules.Single(r => r.rule_set?.Contains("geosite-custom-pureip") == true);
+            await customPureIpRule.action.Should().BeEqualTo("bypass");
+            await customPureIpRule.outbound.Should().BeEqualTo(Global.DirectTag);
+
+            // 3. Skipped rules: DNS port 53, domain rules, non-pure-IP custom ruleset, process/core protection, ICMP, Clash Direct mode, post-resolve rules
+            var dns53Direct = mainRules.Single(r => r.ip_cidr?.Contains("1.1.1.1/32") == true);
+            await dns53Direct.action.Should().BeNull();
+            await dns53Direct.outbound.Should().BeEqualTo(Global.DirectTag);
+
+            var customMixedRule = mainRules.Single(r => r.rule_set?.Contains("geoip-custom-with-domain") == true);
+            await customMixedRule.action.Should().BeNull();
+            await customMixedRule.outbound.Should().BeEqualTo(Global.DirectTag);
+
+            var cnDomainRule = mainRules.Single(r => r.rule_set?.Contains("geosite-cn") == true);
+            await cnDomainRule.action.Should().BeNull();
+            await cnDomainRule.outbound.Should().BeEqualTo(Global.DirectTag);
+
+            var processRule = mainRules.Single(r => r.type == "logical");
+            await processRule.action.Should().BeNull();
+            await processRule.outbound.Should().BeEqualTo(Global.DirectTag);
+
+            var icmpRule = rules.Single(r => r.network?.Contains("icmp") == true);
+            await icmpRule.action.Should().BeNull();
+            await icmpRule.outbound.Should().BeEqualTo(Global.DirectTag);
+
+            var clashDirectModeRule = rules.Single(r => r.clash_mode == nameof(ERuleMode.Direct));
+            await clashDirectModeRule.action.Should().BeNull();
+            await clashDirectModeRule.outbound.Should().BeEqualTo(Global.DirectTag);
+
+            // Post-resolve IPIfNonMatch rules (destination rewritten from domain) must remain plain outbound=direct
+            var postResolveRules = rules.Skip(resolveIdx + 1).ToList();
+            await postResolveRules.Should().NotBeEmpty();
+            await postResolveRules.All(r => r.action != "bypass").Should().BeTrue();
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Test]
+    public async Task GenerateClientConfigContent_AutoBypassDirectRules_ShouldRespectDisableTogglePlatformAndFakeIpSafety()
+    {
+        var routingItem = new RoutingItem
+        {
+            Id = "r-ab-guards",
+            Remarks = "ab-guards",
+            DomainStrategy = Global.AsIs,
+            DomainStrategy4Singbox = string.Empty,
+            RuleSet = JsonUtils.Serialize(new List<RulesItem>
+            {
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "private-ip",
+                    OutboundTag = Global.DirectTag,
+                    Ip = ["geoip:private"],
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "overlap-fakeip",
+                    OutboundTag = Global.DirectTag,
+                    Ip = ["198.18.1.0/24"],
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "disjoint-public-ip",
+                    OutboundTag = Global.DirectTag,
+                    Ip = ["203.0.113.0/24"],
+                },
+            }),
+        };
+
+        var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-guard", "guard");
+
+        // 1. Toggle unchecked (AutoBypassDirectRules = false) -> no bypass conversion
+        var cfgOff = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        cfgOff.TunModeItem.EnableTun = true;
+        cfgOff.TunModeItem.AutoRoute = true;
+        cfgOff.TunModeItem.AutoRedirect = true;
+        cfgOff.TunModeItem.AutoBypassDirectRules = false;
+        CoreConfigTestFactory.BindAppManagerConfig(cfgOff);
+
+        var valOff = NodeValidatorResult.Empty();
+        var ctxOff = LinuxTunValidator.ValidateAndBuildSnapshot(
+            CoreConfigTestFactory.CreateContext(cfgOff, node, ECoreType.sing_box) with
+            {
+                IsLinux = true,
+                IsWindows = false,
+                IsTunEnabled = true,
+                RoutingItem = routingItem,
+            },
+            valOff,
+            hasIndependentPreCore: false,
+            singboxVersionOverride: new Version(1, 14, 12));
+        var genOff = new CoreConfigSingboxService(ctxOff).GenerateClientConfigContent();
+        var rulesOff = JsonUtils.Deserialize<SingboxConfig>(genOff.Data!.ToString())!.route.rules;
+        await rulesOff.Any(r => r.action == "bypass").Should().BeFalse();
+
+        // 2. FakeIP enabled -> skip geoip:private and FakeIP-overlapping CIDRs, while still converting disjoint pure-IP rules
+        var cfgFakeIp = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        cfgFakeIp.TunModeItem.EnableTun = true;
+        cfgFakeIp.TunModeItem.AutoRoute = true;
+        cfgFakeIp.TunModeItem.AutoRedirect = true;
+        cfgFakeIp.TunModeItem.AutoBypassDirectRules = true;
+        cfgFakeIp.SimpleDNSItem.FakeIP = true;
+        cfgFakeIp.SimpleDNSItem.FakeIPv6 = true;
+        CoreConfigTestFactory.BindAppManagerConfig(cfgFakeIp);
+
+        var valFake = NodeValidatorResult.Empty();
+        var ctxFake = LinuxTunValidator.ValidateAndBuildSnapshot(
+            CoreConfigTestFactory.CreateContext(cfgFakeIp, node, ECoreType.sing_box) with
+            {
+                IsLinux = true,
+                IsWindows = false,
+                IsTunEnabled = true,
+                RoutingItem = routingItem,
+                SimpleDnsItem = cfgFakeIp.SimpleDNSItem,
+            },
+            valFake,
+            hasIndependentPreCore: false,
+            singboxVersionOverride: new Version(1, 14, 12));
+        var genFake = new CoreConfigSingboxService(ctxFake).GenerateClientConfigContent();
+        var rulesFake = JsonUtils.Deserialize<SingboxConfig>(genFake.Data!.ToString())!.route.rules;
+
+        await rulesFake.Where(r => r.ip_is_private == true).All(r => r.action is null).Should().BeTrue();
+        await rulesFake.Where(r => r.ip_cidr?.Contains("198.18.1.0/24") == true).All(r => r.action is null).Should().BeTrue();
+        await rulesFake.Where(r => r.ip_cidr?.Contains("203.0.113.0/24") == true).All(r => r.action == "bypass" && r.outbound == Global.DirectTag).Should().BeTrue();
+    }
+
     private static async Task WriteValidTestSrsStubAsync(string path, byte extraByte = 0x00)
     {
         await using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);

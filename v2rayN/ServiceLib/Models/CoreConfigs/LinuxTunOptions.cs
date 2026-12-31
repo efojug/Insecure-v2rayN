@@ -15,6 +15,7 @@ public sealed record LinuxTunOptions
 {
     public string TunInterfaceName { get; init; } = "singbox_tun";
     public bool DualStack { get; init; }
+    public bool AutoBypassDirectRules { get; init; }
     public IReadOnlyList<string>? TunAddresses { get; init; }
     public IReadOnlyList<string>? IncludeInterface { get; init; }
     public IReadOnlyList<string>? IncludeMacAddress { get; init; }
@@ -235,12 +236,15 @@ public static partial class LinuxTunValidator
             ? Array.AsReadOnly(bypassRules.Select(r => JsonUtils.DeepCopy(r)).ToArray())
             : null;
 
+        var canUseBypassAction = effectiveVersion.Equals(SemanticVersion.Zero) || effectiveVersion >= _minBypassVersion;
+
         return isolatedContext with
         {
             LinuxTunOptions = new LinuxTunOptions
             {
                 TunInterfaceName = DefaultTunInterfaceName,
                 DualStack = tun.EnableIPv6Address,
+                AutoBypassDirectRules = tun.AutoBypassDirectRules && canUseBypassAction,
                 TunAddresses = Array.AsReadOnly(tunAddresses.ToArray()),
                 IncludeInterface = includeInterfaces is { Count: > 0 } ? Array.AsReadOnly(includeInterfaces.ToArray()) : null,
                 IncludeMacAddress = includeMacs is { Count: > 0 } ? Array.AsReadOnly(includeMacs.ToArray()) : null,
@@ -1147,6 +1151,34 @@ public static partial class LinuxTunValidator
             {
                 // Ignore temp cleanup failure
             }
+        }
+    }
+
+    public static bool TryCheckPureIpBinarySrsWithInstalledSingbox(string fullPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
+            {
+                return false;
+            }
+
+            var singboxExe = ResolveSingboxExePath(overridePath: null, resolveRealSingboxExe: true);
+            if (string.IsNullOrEmpty(singboxExe) || !File.Exists(singboxExe))
+            {
+                return false;
+            }
+
+            var rawBytes = File.ReadAllBytes(fullPath);
+            var sha256 = Convert.ToHexStringLower(SHA256.HashData(rawBytes));
+            var (isValid, _) = Task.Run(() => ValidateBinarySrsFileAsync(fullPath, sha256, singboxExe, CancellationToken.None))
+                .GetAwaiter()
+                .GetResult();
+            return isValid;
+        }
+        catch
+        {
+            return false;
         }
     }
 
