@@ -133,7 +133,7 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
         }
 
         var checkPreRelease = CoreInfoManager.Instance.GetCheckPreRelease(type, preRelease);
-        return await CheckUpdateAsync(type, checkPreRelease, cancellationToken);
+        return await CheckUpdateAsync(type, checkPreRelease, cancellationToken, checkOnly: true);
     }
 
     public async Task<List<string>> CheckHasUpdateOnlyAll(CancellationToken cancellationToken = default)
@@ -179,7 +179,7 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
 
     #region CheckUpdate private
 
-    private async Task<UpdateResult> CheckUpdateAsync(ECoreType type, bool preRelease, CancellationToken cancellationToken = default)
+    private async Task<UpdateResult> CheckUpdateAsync(ECoreType type, bool preRelease, CancellationToken cancellationToken, bool checkOnly = false)
     {
         if (type == ECoreType.v2rayN && !CoreInfoManager.Instance.IsCheckUpdateSupported(type))
         {
@@ -193,7 +193,7 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
             {
                 return result;
             }
-            return await ParseDownloadUrl(type, result, cancellationToken);
+            return await ParseDownloadUrl(type, result, cancellationToken, checkOnly);
         }
         catch (Exception ex)
         {
@@ -243,7 +243,7 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
         }
     }
 
-    private async Task<UpdateResult> ParseDownloadUrl(ECoreType type, UpdateResult result, CancellationToken cancellationToken = default)
+    private async Task<UpdateResult> ParseDownloadUrl(ECoreType type, UpdateResult result, CancellationToken cancellationToken, bool checkOnly)
     {
         try
         {
@@ -260,7 +260,7 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
                 case ECoreType.v2fly_v5:
                 case ECoreType.mihomo:
                     {
-                        curVersion = await CoreInfoManager.Instance.RefreshCoreVersion(type, cancellationToken);
+                        curVersion = await CoreInfoManager.Instance.RefreshCoreVersion(type, cancellationToken, throwOnError: checkOnly);
                         message = string.Format(ResUI.IsLatestCore, type, curVersion.ToStandardVersionString("v"));
                         url = string.Format(coreUrl, version);
                         break;
@@ -268,7 +268,7 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
 
                 case ECoreType.sing_box:
                     {
-                        curVersion = await CoreInfoManager.Instance.RefreshCoreVersion(type, cancellationToken);
+                        curVersion = await CoreInfoManager.Instance.RefreshCoreVersion(type, cancellationToken, throwOnError: checkOnly);
                         message = string.Format(ResUI.IsLatestCore, type, curVersion.ToStandardVersionString("v"));
                         url = string.Format(coreUrl, version, version.ToString().RemovePrefix("v"));
                         break;
@@ -294,7 +294,7 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
         }
         catch (Exception ex)
         {
-            Logging.SaveLog(_tag, ex);
+            Logging.SaveLog($"{_tag}, {type}", ex);
             await UpdateFunc(false, ex.Message);
             return new UpdateResult(false, ex.Message);
         }
