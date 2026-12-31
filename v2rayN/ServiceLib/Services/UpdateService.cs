@@ -179,86 +179,6 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
 
     #region CheckUpdate private
 
-    private async Task<UpdateResult> CheckSnapshotUpdateAsync(CancellationToken cancellationToken = default)
-    {
-        if (!CoreInfoManager.Instance.IsCheckUpdateSupported(ECoreType.v2rayN))
-        {
-            return new UpdateResult(false, ResUI.MsgNotSupport);
-        }
-
-        try
-        {
-            var coreInfo = CoreInfoManager.Instance.GetCoreInfo(ECoreType.v2rayN);
-            if (coreInfo == null)
-            {
-                return new UpdateResult(false, string.Empty);
-            }
-
-            var (exists, remoteSha) = await ReleaseSource.GetSnapshotReleaseAsync(coreInfo, cancellationToken);
-            if (!exists)
-            {
-                return new UpdateResult(false, LinuxAutoRedirectTexts.MsgSnapshotNotFound);
-            }
-
-            var localSha = Utils.GetBuildCommitSha();
-            if (IsSameCommitSha(localSha, remoteSha))
-            {
-                return new UpdateResult(false, LinuxAutoRedirectTexts.MsgAlreadyLatestSnapshot(ShortSha(localSha)));
-            }
-
-            var coreUrl = await GetUrlFromCore(coreInfo) ?? string.Empty;
-            var url = string.Format(coreUrl, GitHubReleaseSource.SnapshotTag);
-            var shortRemote = ShortSha(remoteSha);
-            var shortLocal = ShortSha(localSha);
-            var verStr = string.IsNullOrEmpty(shortRemote)
-                ? $"{Utils.GetVersionInfo()}-snapshot"
-                : $"{Utils.GetVersionInfo()}-snapshot+{shortRemote}";
-
-            return new UpdateResult(true, SemanticVersion.ParseOrZero(verStr))
-            {
-                Msg = LinuxAutoRedirectTexts.MsgNewSnapshotAvailable(
-                    string.IsNullOrEmpty(shortRemote) ? GitHubReleaseSource.SnapshotTag : shortRemote,
-                    shortLocal),
-                Url = url,
-            };
-        }
-        catch (Exception ex)
-        {
-            Logging.SaveLog(_tag, ex);
-            await UpdateFunc(false, ex.Message);
-            return new UpdateResult(false, ex.Message);
-        }
-    }
-
-    public static bool IsSameCommitSha(string? shaA, string? shaB)
-    {
-        if (string.IsNullOrWhiteSpace(shaA) || string.IsNullOrWhiteSpace(shaB))
-        {
-            return false;
-        }
-
-        var a = shaA.Trim();
-        var b = shaB.Trim();
-        if (a.Length < 7 || b.Length < 7)
-        {
-            return false;
-        }
-
-        return a.StartsWith(b, StringComparison.OrdinalIgnoreCase)
-               || b.StartsWith(a, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ShortSha(string? sha)
-    {
-        if (string.IsNullOrWhiteSpace(sha))
-        {
-            return string.Empty;
-        }
-
-        var trimmed = sha.Trim();
-        return trimmed.Length > 8 ? trimmed[..8] : trimmed;
-    }
-
     private async Task<UpdateResult> CheckUpdateAsync(ECoreType type, bool preRelease, CancellationToken cancellationToken = default)
     {
         if (type == ECoreType.v2rayN && !CoreInfoManager.Instance.IsCheckUpdateSupported(type))
@@ -684,4 +604,88 @@ public class UpdateService(DownloadService downloadService, Config config, Func<
     {
         await _updateFunc?.Invoke(notify, msg);
     }
+
+    #region Snapshot Update
+
+    private async Task<UpdateResult> CheckSnapshotUpdateAsync(CancellationToken cancellationToken = default)
+    {
+        if (!CoreInfoManager.Instance.IsCheckUpdateSupported(ECoreType.v2rayN))
+        {
+            return new UpdateResult(false, ResUI.MsgNotSupport);
+        }
+
+        try
+        {
+            var coreInfo = CoreInfoManager.Instance.GetCoreInfo(ECoreType.v2rayN);
+            if (coreInfo == null)
+            {
+                return new UpdateResult(false, string.Empty);
+            }
+
+            var (exists, remoteSha) = await ReleaseSource.GetSnapshotReleaseAsync(coreInfo, cancellationToken);
+            if (!exists)
+            {
+                return new UpdateResult(false, LinuxAutoRedirectTexts.MsgSnapshotNotFound);
+            }
+
+            var localSha = Utils.GetBuildCommitSha();
+            if (IsSameCommitSha(localSha, remoteSha))
+            {
+                return new UpdateResult(false, LinuxAutoRedirectTexts.MsgAlreadyLatestSnapshot(ShortSha(localSha)));
+            }
+
+            var coreUrl = await GetUrlFromCore(coreInfo) ?? string.Empty;
+            var url = string.Format(coreUrl, GitHubReleaseSource.SnapshotTag);
+            var shortRemote = ShortSha(remoteSha);
+            var shortLocal = ShortSha(localSha);
+            var verStr = string.IsNullOrEmpty(shortRemote)
+                ? $"{Utils.GetVersionInfo()}-snapshot"
+                : $"{Utils.GetVersionInfo()}-snapshot+{shortRemote}";
+
+            return new UpdateResult(true, SemanticVersion.ParseOrZero(verStr))
+            {
+                Msg = LinuxAutoRedirectTexts.MsgNewSnapshotAvailable(
+                    string.IsNullOrEmpty(shortRemote) ? GitHubReleaseSource.SnapshotTag : shortRemote,
+                    shortLocal),
+                Url = url,
+            };
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+            await UpdateFunc(false, ex.Message);
+            return new UpdateResult(false, ex.Message);
+        }
+    }
+
+    public static bool IsSameCommitSha(string? shaA, string? shaB)
+    {
+        if (string.IsNullOrWhiteSpace(shaA) || string.IsNullOrWhiteSpace(shaB))
+        {
+            return false;
+        }
+
+        var a = shaA.Trim();
+        var b = shaB.Trim();
+        if (a.Length < 7 || b.Length < 7)
+        {
+            return false;
+        }
+
+        return a.StartsWith(b, StringComparison.OrdinalIgnoreCase)
+               || b.StartsWith(a, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ShortSha(string? sha)
+    {
+        if (string.IsNullOrWhiteSpace(sha))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = sha.Trim();
+        return trimmed.Length > 8 ? trimmed[..8] : trimmed;
+    }
+
+    #endregion Snapshot Update
 }
