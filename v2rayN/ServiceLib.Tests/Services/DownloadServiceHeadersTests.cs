@@ -373,7 +373,7 @@ public class DownloadServiceHeadersTests
             {
                 await _serverTask;
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException)
             {
             }
             finally
