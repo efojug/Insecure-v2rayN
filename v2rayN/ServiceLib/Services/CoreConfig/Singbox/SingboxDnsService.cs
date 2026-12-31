@@ -482,14 +482,7 @@ public partial class CoreConfigSingboxService
         {
             var canUseDnsEvaluate = context.CoreVersion.Equals(SemanticVersion.Zero)
                                     || context.CoreVersion >= new SemanticVersion(1, 14, 0);
-            var directGeoIpRegions = rules
-                .Where(it => it.Enabled && it.RuleType != ERuleType.DNS && it.OutboundTag == Global.DirectTag && it.Ip is { Count: > 0 })
-                .SelectMany(it => it.Ip!)
-                .Where(ip => ip.StartsWith(Global.GeoIPPrefix, StringComparison.OrdinalIgnoreCase))
-                .Select(ip => ip[Global.GeoIPPrefix.Length..].Trim())
-                .Where(r => !string.IsNullOrEmpty(r) && !string.Equals(r, "private", StringComparison.OrdinalIgnoreCase))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var directGeoIpRegions = GetDirectManagedGeoIpRegions(rules);
 
             if (canUseDnsEvaluate && directGeoIpRegions.Count > 0 && directDnsList.Count > 0)
             {

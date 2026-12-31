@@ -284,11 +284,14 @@ public partial class CoreConfigSingboxService
                 if (context.LinuxTunOptions is { EnableDnsReverseMapping: true } && !hasProtocolRoutingRule)
                 {
                     var tunInboundTag = _coreConfig.inbounds.FirstOrDefault(i => i.type == "tun")?.tag.NullIfEmpty() ?? "tun";
+                    var directGeoIps = GetDirectManagedGeoIpRegions(routingRules);
+
                     _coreConfig.route.rules.Add(new()
                     {
                         inbound = [tunInboundTag],
                         network = ["tcp"],
                         domain_regex = ["."],
+                        geoip = directGeoIps.Count > 0 ? directGeoIps : null,
                         invert = true,
                         action = "sniff",
                     });
@@ -353,6 +356,37 @@ public partial class CoreConfigSingboxService
         {
             Logging.SaveLog(_tag, ex);
         }
+    }
+
+    private List<string> GetDirectManagedGeoIpRegions(IEnumerable<RulesItem> rules)
+    {
+        HashSet<string>? customRulesetTags = null;
+        var customPath = context.RoutingItem?.CustomRulesetPath4Singbox;
+        if (customPath.IsNotEmpty())
+        {
+            var raw = File.Exists(customPath) ? File.ReadAllText(customPath) : EmbedUtils.LoadResource(customPath);
+            if (raw.IsNotEmpty())
+            {
+                customRulesetTags = (JsonUtils.Deserialize<List<Ruleset4Sbox>>(raw) ?? [])
+                    .Select(t => t.tag)
+                    .Where(t => !string.IsNullOrWhiteSpace(t))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase)!;
+            }
+        }
+
+        return rules
+            .Where(it => it.Enabled
+                         && it.RuleType != ERuleType.DNS
+                         && string.Equals(GenRoutingUserRuleOutbound(it.OutboundTag ?? Global.ProxyTag), Global.DirectTag, StringComparison.Ordinal)
+                         && it.Ip is { Count: > 0 })
+            .SelectMany(it => it.Ip!)
+            .Where(ip => ip.StartsWith(Global.GeoIPPrefix, StringComparison.OrdinalIgnoreCase))
+            .Select(ip => ip[Global.GeoIPPrefix.Length..].Trim())
+            .Where(r => !string.IsNullOrEmpty(r)
+                        && !string.Equals(r, "private", StringComparison.OrdinalIgnoreCase)
+                        && (customRulesetTags is null || !customRulesetTags.Contains($"geoip-{r}")))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     private void OptimizeLinuxDirectRulesToKernelBypass(HashSet<Rule4Sbox> candidateUserRules)

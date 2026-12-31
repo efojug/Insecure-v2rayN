@@ -1137,6 +1137,8 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             await rules[sniffIdx].domain_regex.Should().NotBeNull();
             await rules[sniffIdx].domain_regex!.Count.Should().BeEqualTo(1);
             await rules[sniffIdx].domain_regex![0].Should().BeEqualTo(".");
+            await rules[sniffIdx].rule_set.Should().NotBeNull();
+            await rules[sniffIdx].rule_set!.SequenceEqual(["geoip-cn"]).Should().BeTrue();
             await rules[sniffIdx].invert.Should().BeEqualTo(true);
 
             // 1. Pre-sniff hoisted direct rules (private LAN + game subnet) -> action=bypass + outbound=direct fallback
