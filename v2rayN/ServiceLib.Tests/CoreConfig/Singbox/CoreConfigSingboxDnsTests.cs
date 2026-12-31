@@ -555,20 +555,20 @@ public class CoreConfigSingboxDnsTests : CoreConfigSingboxServiceTestsBase
         await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.action == "predefined").Should().BeFalse();
         await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.server == Global.SingboxDirectDNSTag).Should().BeTrue();
 
-        // 3. Unmatched fallback domains: FakeIP + SVCB/HTTPS block only when final outbound is Proxy (!useDirectDns)
+        // 3. Unmatched fallback domains: FakeIP + SVCB/HTTPS block (with singbox_fakeip_filter exemption for STUN/NTP/LAN) only when final outbound is Proxy (!useDirectDns)
         var catchAllFakeIdx = dnsRules.FindIndex(r =>
-            r.rule_set is null
-            && r.domain is null
-            && r.type is null
+            r.type == "logical"
+            && r.mode == "and"
             && r.server == Global.SingboxFakeDNSTag
-            && r.query_type?.SequenceEqual([1, 28]) == true);
+            && r.rules?.Any(c => c.query_type?.SequenceEqual([1, 28]) == true) == true
+            && r.rules?.Any(c => c.invert == true && c.domain_keyword?.Contains("stun") == true) == true);
         var catchAllSvcbIdx = dnsRules.FindIndex(r =>
-            r.rule_set is null
-            && r.domain is null
-            && r.type is null
-            && r.query_type?.SequenceEqual([64, 65]) == true
+            r.type == "logical"
+            && r.mode == "and"
             && r.action == "predefined"
-            && r.rcode == "NOERROR");
+            && r.rcode == "NOERROR"
+            && r.rules?.Any(c => c.query_type?.SequenceEqual([64, 65]) == true) == true
+            && r.rules?.Any(c => c.invert == true && c.domain_keyword?.Contains("stun") == true) == true);
 
         if (whitelistFinalProxy)
         {

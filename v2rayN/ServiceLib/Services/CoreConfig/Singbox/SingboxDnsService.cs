@@ -282,44 +282,7 @@ public partial class CoreConfigSingboxService
 
         if (simpleDnsItem.FakeIP == true && simpleDnsItem.GlobalFakeIp != false)
         {
-            var fakeipFilterRule =
-                JsonUtils.Deserialize<Rule4Sbox>(EmbedUtils.GetEmbedText(Global.SingboxFakeIPFilterFileName));
-            fakeipFilterRule.invert = true;
-            var rule4Fake = new Rule4Sbox
-            {
-                server = Global.SingboxFakeDNSTag,
-                type = "logical",
-                mode = "and",
-                rewrite_ttl = 1,
-                rules =
-                [
-                    new()
-                    {
-                        query_type = [1, 28], // A and AAAA
-                    },
-                    fakeipFilterRule,
-                ],
-            };
-
-            _coreConfig.dns.rules.Add(rule4Fake);
-            if (simpleDnsItem.BlockBindingQuery != true)
-            {
-                _coreConfig.dns.rules.Add(new()
-                {
-                    type = "logical",
-                    mode = "and",
-                    action = "predefined",
-                    rcode = "NOERROR",
-                    rules =
-                    [
-                        new()
-                        {
-                            query_type = [64, 65], // SVCB and HTTPS
-                        },
-                        JsonUtils.DeepCopy(fakeipFilterRule),
-                    ],
-                });
-            }
+            AddFilteredCatchAllFakeIpRules();
         }
 
         if (simpleDnsItem.BlockAAAAQuery == true)
@@ -482,25 +445,7 @@ public partial class CoreConfigSingboxService
         var useDirectDns = UseDirectDns();
         if ((!useDirectDns) && simpleDnsItem.FakeIP == true && simpleDnsItem.GlobalFakeIp == false)
         {
-            _coreConfig.dns.rules.Add(new()
-            {
-                server = Global.SingboxFakeDNSTag,
-                query_type =
-                [
-                    1,
-                    28,
-                ], // A and AAAA
-                rewrite_ttl = 1,
-            });
-            if (simpleDnsItem.BlockBindingQuery != true)
-            {
-                _coreConfig.dns.rules.Add(new()
-                {
-                    query_type = [64, 65], // SVCB and HTTPS
-                    action = "predefined",
-                    rcode = "NOERROR",
-                });
-            }
+            AddFilteredCatchAllFakeIpRules();
         }
         var tempRuleItem = new RulesItem
         {
@@ -574,6 +519,48 @@ public partial class CoreConfigSingboxService
             {
                 var ruleList = BuildMultiRules(rule, item, dnsList);
                 _coreConfig.dns.rules.AddRange(ruleList);
+            }
+        }
+
+        void AddFilteredCatchAllFakeIpRules()
+        {
+            var fakeipFilterRule =
+                JsonUtils.Deserialize<Rule4Sbox>(EmbedUtils.GetEmbedText(Global.SingboxFakeIPFilterFileName))!;
+            fakeipFilterRule.invert = true;
+
+            _coreConfig.dns.rules.Add(new()
+            {
+                server = Global.SingboxFakeDNSTag,
+                type = "logical",
+                mode = "and",
+                rewrite_ttl = 1,
+                rules =
+                [
+                    new()
+                    {
+                        query_type = [1, 28], // A and AAAA
+                    },
+                    fakeipFilterRule,
+                ],
+            });
+
+            if (simpleDnsItem.BlockBindingQuery != true)
+            {
+                _coreConfig.dns.rules.Add(new()
+                {
+                    type = "logical",
+                    mode = "and",
+                    action = "predefined",
+                    rcode = "NOERROR",
+                    rules =
+                    [
+                        new()
+                        {
+                            query_type = [64, 65], // SVCB and HTTPS
+                        },
+                        JsonUtils.DeepCopy(fakeipFilterRule),
+                    ],
+                });
             }
         }
     }
