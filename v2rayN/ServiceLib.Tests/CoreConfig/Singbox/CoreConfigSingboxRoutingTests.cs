@@ -1130,16 +1130,15 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             var sniffIdx = rules.FindIndex(r => r.action == "sniff");
             var resolveIdx = rules.FindLastIndex(r => r.action == "resolve");
             await (sniffIdx > 0 && resolveIdx > sniffIdx).Should().BeTrue();
-            await rules[sniffIdx].inbound.Should().NotBeNull();
-            await rules[sniffIdx].inbound!.SequenceEqual(["tun"]).Should().BeTrue();
-            await rules[sniffIdx].network.Should().NotBeNull();
-            await rules[sniffIdx].network!.SequenceEqual(["tcp"]).Should().BeTrue();
-            await rules[sniffIdx].domain_regex.Should().NotBeNull();
-            await rules[sniffIdx].domain_regex!.Count.Should().BeEqualTo(1);
-            await rules[sniffIdx].domain_regex![0].Should().BeEqualTo(".");
-            await rules[sniffIdx].rule_set.Should().NotBeNull();
-            await rules[sniffIdx].rule_set!.SequenceEqual(["geoip-cn"]).Should().BeTrue();
+            await rules[sniffIdx].type.Should().BeEqualTo("logical");
+            await rules[sniffIdx].mode.Should().BeEqualTo("and");
             await rules[sniffIdx].invert.Should().BeEqualTo(true);
+            await rules[sniffIdx].rules.Should().NotBeNull();
+            await rules[sniffIdx].rules!.Count.Should().BeEqualTo(2);
+            await rules[sniffIdx].rules![0].inbound!.SequenceEqual(["tun"]).Should().BeTrue();
+            await rules[sniffIdx].rules![0].network!.SequenceEqual(["tcp"]).Should().BeTrue();
+            await rules[sniffIdx].rules![0].domain_regex!.SequenceEqual(["."]).Should().BeTrue();
+            await rules[sniffIdx].rules![1].rule_set!.SequenceEqual(["geoip-cn"]).Should().BeTrue();
 
             // 1. Pre-sniff hoisted direct rules (private LAN + game subnet) -> action=bypass + outbound=direct fallback
             var preSniffPrivate = rules.Take(sniffIdx).Single(r => r.ip_is_private == true);

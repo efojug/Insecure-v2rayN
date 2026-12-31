@@ -286,15 +286,40 @@ public partial class CoreConfigSingboxService
                     var tunInboundTag = _coreConfig.inbounds.FirstOrDefault(i => i.type == "tun")?.tag.NullIfEmpty() ?? "tun";
                     var directGeoIps = GetDirectManagedGeoIpRegions(routingRules);
 
-                    _coreConfig.route.rules.Add(new()
+                    if (directGeoIps.Count > 0)
                     {
-                        inbound = [tunInboundTag],
-                        network = ["tcp"],
-                        domain_regex = ["."],
-                        geoip = directGeoIps.Count > 0 ? directGeoIps : null,
-                        invert = true,
-                        action = "sniff",
-                    });
+                        _coreConfig.route.rules.Add(new()
+                        {
+                            type = "logical",
+                            mode = "and",
+                            invert = true,
+                            action = "sniff",
+                            rules =
+                            [
+                                new()
+                                {
+                                    inbound = [tunInboundTag],
+                                    network = ["tcp"],
+                                    domain_regex = ["."],
+                                },
+                                new()
+                                {
+                                    geoip = directGeoIps,
+                                },
+                            ],
+                        });
+                    }
+                    else
+                    {
+                        _coreConfig.route.rules.Add(new()
+                        {
+                            inbound = [tunInboundTag],
+                            network = ["tcp"],
+                            domain_regex = ["."],
+                            invert = true,
+                            action = "sniff",
+                        });
+                    }
                 }
                 else
                 {
