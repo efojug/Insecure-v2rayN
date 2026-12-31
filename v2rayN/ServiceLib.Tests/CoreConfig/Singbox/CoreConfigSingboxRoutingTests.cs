@@ -991,10 +991,11 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
 
             var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
             await config.TunModeItem.AutoBypassDirectRules.Should().BeTrue(); // Enabled by default
-            await config.TunModeItem.EnableTunDnsReverseMapping.Should().BeTrue(); // Enabled by default
+            await config.TunModeItem.EnableTunDnsReverseMapping.Should().BeFalse(); // Disabled by default (opt-in)
             config.TunModeItem.EnableTun = true;
             config.TunModeItem.AutoRoute = true;
             config.TunModeItem.AutoRedirect = true;
+            config.TunModeItem.EnableTunDnsReverseMapping = true;
             config.TunModeItem.IcmpRouting = "direct";
             CoreConfigTestFactory.BindAppManagerConfig(config);
 
@@ -1129,6 +1130,10 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             var sniffIdx = rules.FindIndex(r => r.action == "sniff");
             var resolveIdx = rules.FindLastIndex(r => r.action == "resolve");
             await (sniffIdx > 0 && resolveIdx > sniffIdx).Should().BeTrue();
+            await rules[sniffIdx].inbound.Should().NotBeNull();
+            await rules[sniffIdx].inbound!.SequenceEqual(["tun"]).Should().BeTrue();
+            await rules[sniffIdx].network.Should().NotBeNull();
+            await rules[sniffIdx].network!.SequenceEqual(["tcp"]).Should().BeTrue();
             await rules[sniffIdx].domain_regex.Should().NotBeNull();
             await rules[sniffIdx].domain_regex!.Count.Should().BeEqualTo(1);
             await rules[sniffIdx].domain_regex![0].Should().BeEqualTo(".");
@@ -1236,7 +1241,7 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
 
         var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-guard", "guard");
 
-        // 1. AutoBypassDirectRules = false -> no bypass conversion
+        // 1. AutoBypassDirectRules = false (with default EnableTunDnsReverseMapping = false) -> no bypass conversion, unconditional sniff
         var cfgOff = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
         cfgOff.TunModeItem.EnableTun = true;
         cfgOff.TunModeItem.AutoRoute = true;
@@ -1257,13 +1262,14 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             singboxVersionOverride: new Version(1, 14, 12));
         var sboxOff = JsonUtils.Deserialize<SingboxConfig>(new CoreConfigSingboxService(ctxOff).GenerateClientConfigContent().Data!.ToString())!;
         await sboxOff.route.rules.Any(r => r.action == "bypass").Should().BeFalse();
-        await sboxOff.dns!.reverse_mapping.Should().BeEqualTo(true);
+        await sboxOff.dns!.reverse_mapping.Should().BeNull();
 
-        // 2. Unknown sing-box version (SemanticVersion.Zero) -> safely skips optional bypass and reverse_mapping optimizations
+        // 2. Unknown sing-box version (SemanticVersion.Zero) -> safely skips optional bypass and reverse_mapping optimizations even when requested
         var cfgUnknownVer = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
         cfgUnknownVer.TunModeItem.EnableTun = true;
         cfgUnknownVer.TunModeItem.AutoRoute = true;
         cfgUnknownVer.TunModeItem.AutoRedirect = true;
+        cfgUnknownVer.TunModeItem.EnableTunDnsReverseMapping = true;
         CoreConfigTestFactory.BindAppManagerConfig(cfgUnknownVer);
 
         var ctxUnknownVer = LinuxTunValidator.ValidateAndBuildSnapshot(
@@ -1342,6 +1348,7 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
         cfgProto.TunModeItem.EnableTun = true;
         cfgProto.TunModeItem.AutoRoute = true;
         cfgProto.TunModeItem.AutoRedirect = true;
+        cfgProto.TunModeItem.EnableTunDnsReverseMapping = true;
         CoreConfigTestFactory.BindAppManagerConfig(cfgProto);
 
         var ctxProto = LinuxTunValidator.ValidateAndBuildSnapshot(

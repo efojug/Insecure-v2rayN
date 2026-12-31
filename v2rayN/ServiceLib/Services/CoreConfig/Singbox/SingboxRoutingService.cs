@@ -283,8 +283,11 @@ public partial class CoreConfigSingboxService
                 var hasProtocolRoutingRule = routingRules.Any(r => r.Protocol is { Count: > 0 });
                 if (context.LinuxTunOptions is { EnableDnsReverseMapping: true } && !hasProtocolRoutingRule)
                 {
+                    var tunInboundTag = _coreConfig.inbounds.FirstOrDefault(i => i.type == "tun")?.tag.NullIfEmpty() ?? "tun";
                     _coreConfig.route.rules.Add(new()
                     {
+                        inbound = [tunInboundTag],
+                        network = ["tcp"],
                         domain_regex = ["."],
                         invert = true,
                         action = "sniff",

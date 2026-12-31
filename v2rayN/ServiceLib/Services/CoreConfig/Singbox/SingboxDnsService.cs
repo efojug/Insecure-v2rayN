@@ -302,6 +302,24 @@ public partial class CoreConfigSingboxService
             };
 
             _coreConfig.dns.rules.Add(rule4Fake);
+            if (simpleDnsItem.BlockBindingQuery != true)
+            {
+                _coreConfig.dns.rules.Add(new()
+                {
+                    type = "logical",
+                    mode = "and",
+                    action = "predefined",
+                    rcode = "NOERROR",
+                    rules =
+                    [
+                        new()
+                        {
+                            query_type = [64, 65], // SVCB and HTTPS
+                        },
+                        JsonUtils.DeepCopy(fakeipFilterRule),
+                    ],
+                });
+            }
         }
 
         if (simpleDnsItem.BlockAAAAQuery == true)
@@ -448,6 +466,15 @@ public partial class CoreConfigSingboxService
                     }; // A and AAAA
                     rule4Fake.rewrite_ttl = 1;
                     _coreConfig.dns.rules.Add(rule4Fake);
+
+                    if (simpleDnsItem.BlockBindingQuery != true)
+                    {
+                        var rule4FakeSvcb = JsonUtils.DeepCopy(rule);
+                        rule4FakeSvcb.query_type = [64, 65]; // SVCB and HTTPS
+                        rule4FakeSvcb.action = "predefined";
+                        rule4FakeSvcb.rcode = "NOERROR";
+                        _coreConfig.dns.rules.Add(rule4FakeSvcb);
+                    }
                 }
                 AddRules(rule, item, remoteDnsList);
             }
@@ -465,6 +492,15 @@ public partial class CoreConfigSingboxService
                 ], // A and AAAA
                 rewrite_ttl = 1,
             });
+            if (simpleDnsItem.BlockBindingQuery != true)
+            {
+                _coreConfig.dns.rules.Add(new()
+                {
+                    query_type = [64, 65], // SVCB and HTTPS
+                    action = "predefined",
+                    rcode = "NOERROR",
+                });
+            }
         }
         var tempRuleItem = new RulesItem
         {

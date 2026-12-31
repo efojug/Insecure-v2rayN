@@ -7,6 +7,7 @@ public partial class DNSSettingViewModel : MyReactiveObject, ICloseable
     [Reactive] public partial bool UseSystemHosts { get; set; }
     [Reactive] public partial bool AddCommonHosts { get; set; }
     [Reactive] public partial bool FakeIP { get; set; }
+    [Reactive] public partial bool ProxyOnlyFakeIP { get; set; }
     [Reactive] public partial string FakeIPRange { get; set; }
     [Reactive] public partial bool FakeIPv6 { get; set; }
     [Reactive] public partial string FakeIPv6Range { get; set; }
@@ -85,6 +86,7 @@ public partial class DNSSettingViewModel : MyReactiveObject, ICloseable
         UseSystemHosts = item.UseSystemHosts ?? false;
         AddCommonHosts = item.AddCommonHosts ?? false;
         FakeIP = item.FakeIP ?? false;
+        ProxyOnlyFakeIP = item.GlobalFakeIp == false;
         FakeIPRange = item.FakeIPRange ?? string.Empty;
         FakeIPv6 = item.FakeIPv6 ?? false;
         FakeIPv6Range = item.FakeIPv6Range ?? Global.FakeIPv6Ranges.First();
@@ -129,6 +131,7 @@ public partial class DNSSettingViewModel : MyReactiveObject, ICloseable
         _config.SimpleDNSItem.UseSystemHosts = UseSystemHosts;
         _config.SimpleDNSItem.AddCommonHosts = AddCommonHosts;
         _config.SimpleDNSItem.FakeIP = FakeIP;
+        _config.SimpleDNSItem.GlobalFakeIp = !ProxyOnlyFakeIP;
         _config.SimpleDNSItem.FakeIPRange = FakeIPRange;
         _config.SimpleDNSItem.FakeIPv6 = FakeIPv6;
         _config.SimpleDNSItem.FakeIPv6Range = FakeIPv6Range;

@@ -464,4 +464,127 @@ public class CoreConfigSingboxDnsTests : CoreConfigSingboxServiceTestsBase
         await tags.Should().Contain(cfg.dns!.final);
         await tags.Should().Contain(cfg.route.default_domain_resolver!.server);
     }
+
+    [Test]
+    [Arguments(true, false)]
+    [Arguments(false, false)]
+    [Arguments(true, true)]
+    public async Task GenerateClientConfigContent_SelectiveFakeIp_ShouldSuppressSvcbHttpsOnProxyDomainsAndKeepRealDnsForDirectDomains(
+        bool whitelistFinalProxy,
+        bool globalBlockBinding)
+    {
+        var config = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        config.SimpleDNSItem.FakeIP = true;
+        config.SimpleDNSItem.GlobalFakeIp = false; // Proxy domains only
+        config.SimpleDNSItem.BlockBindingQuery = globalBlockBinding;
+        config.SimpleDNSItem.DirectDNS = "223.5.5.5";
+        config.SimpleDNSItem.RemoteDNS = "1.1.1.1";
+        CoreConfigTestFactory.BindAppManagerConfig(config);
+
+        var rulesList = new List<RulesItem>
+        {
+            new()
+            {
+                Enabled = true,
+                OutboundTag = Global.ProxyTag,
+                Domain = ["geosite:google"],
+            },
+            new()
+            {
+                Enabled = true,
+                OutboundTag = Global.DirectTag,
+                Domain = ["geosite:cn"],
+            },
+        };
+
+        if (!whitelistFinalProxy)
+        {
+            rulesList.Add(new()
+            {
+                Enabled = true,
+                RuleType = ERuleType.Routing,
+                OutboundTag = Global.DirectTag,
+                Ip = ["0.0.0.0/0"],
+                Port = "0-65535",
+                Network = "tcp,udp",
+            });
+        }
+
+        var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-sel-fakeip", "sel-fakeip");
+        var context = CoreConfigTestFactory.CreateContext(config, node, ECoreType.sing_box) with
+        {
+            RoutingItem = new RoutingItem
+            {
+                Id = "r-selective-fakeip",
+                Remarks = "selective-fakeip",
+                DomainStrategy = Global.AsIs,
+                DomainStrategy4Singbox = string.Empty,
+                RuleSet = JsonUtils.Serialize(rulesList),
+            },
+        };
+
+        var cfg = GenerateConfig(context);
+        var dnsRules = cfg.dns.rules!;
+
+        // 1. Explicit proxy domain rule (geosite-google): A/AAAA -> fake-ip, SVCB/HTTPS (64,65) -> predefined NOERROR before remote-dns
+        var googleFakeIdx = dnsRules.FindIndex(r =>
+            r.rule_set?.Contains("geosite-google") == true
+            && r.server == Global.SingboxFakeDNSTag
+            && r.query_type?.SequenceEqual([1, 28]) == true);
+        var googleRemoteIdx = dnsRules.FindIndex(r =>
+            r.rule_set?.Contains("geosite-google") == true
+            && r.server == Global.SingboxRemoteDNSTag);
+        await (googleFakeIdx >= 0 && googleRemoteIdx > googleFakeIdx).Should().BeTrue();
+
+        var googleSvcbIdx = dnsRules.FindIndex(r =>
+            r.rule_set?.Contains("geosite-google") == true
+            && r.query_type?.SequenceEqual([64, 65]) == true
+            && r.action == "predefined"
+            && r.rcode == "NOERROR");
+        if (globalBlockBinding)
+        {
+            await googleSvcbIdx.Should().BeEqualTo(-1);
+        }
+        else
+        {
+            await (googleSvcbIdx > googleFakeIdx && googleSvcbIdx < googleRemoteIdx).Should().BeTrue();
+        }
+
+        // 2. Direct domain rule (geosite-cn): real direct-dns only, never FakeIP and never per-rule SVCB/HTTPS block
+        await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.server == Global.SingboxFakeDNSTag).Should().BeFalse();
+        await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.action == "predefined").Should().BeFalse();
+        await dnsRules.Any(r => r.rule_set?.Contains("geosite-cn") == true && r.server == Global.SingboxDirectDNSTag).Should().BeTrue();
+
+        // 3. Unmatched fallback domains: FakeIP + SVCB/HTTPS block only when final outbound is Proxy (!useDirectDns)
+        var catchAllFakeIdx = dnsRules.FindIndex(r =>
+            r.rule_set is null
+            && r.domain is null
+            && r.type is null
+            && r.server == Global.SingboxFakeDNSTag
+            && r.query_type?.SequenceEqual([1, 28]) == true);
+        var catchAllSvcbIdx = dnsRules.FindIndex(r =>
+            r.rule_set is null
+            && r.domain is null
+            && r.type is null
+            && r.query_type?.SequenceEqual([64, 65]) == true
+            && r.action == "predefined"
+            && r.rcode == "NOERROR");
+
+        if (whitelistFinalProxy)
+        {
+            await (catchAllFakeIdx > googleRemoteIdx).Should().BeTrue();
+            if (!globalBlockBinding)
+            {
+                await (catchAllSvcbIdx > catchAllFakeIdx).Should().BeTrue();
+            }
+        }
+        else
+        {
+            await catchAllFakeIdx.Should().BeEqualTo(-1);
+            if (!globalBlockBinding)
+            {
+                await catchAllSvcbIdx.Should().BeEqualTo(-1);
+            }
+        }
+    }
 }

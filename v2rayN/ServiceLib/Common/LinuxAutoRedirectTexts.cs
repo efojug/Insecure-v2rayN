@@ -27,8 +27,16 @@ public static class LinuxAutoRedirectTexts
              : "Enable DNS reverse mapping for TCP PreMatch bypass (reverse_mapping)";
 
     public static string TbTunDnsReverseMappingTip =>
-        IsZh ? "开启 dns.reverse_mapping 并在首包已知域名时跳过重复 sniff，让 Steam 下载、国内视频等 TCP 大流量也能在 SYN 首包走内核直通（保留真实双栈 IP，无需开启全局 FakeIP）"
-             : "Enable dns.reverse_mapping and skip redundant sniff when domain is already known on TCP SYN, allowing TCP direct downloads/streams to kernel-bypass without FakeIP";
+        IsZh ? "开启 dns.reverse_mapping 并在 TUN TCP 首包已知域名时跳过重复 sniff，让 Steam 下载、国内视频等 TCP 大流量走内核直通（建议配合 DNS 设置中的「FakeIP + 仅代理域名使用 FakeIP」开启，避免共享 CDN IP 串域名）"
+             : "Enable dns.reverse_mapping and skip redundant sniff on TUN TCP SYN when domain is already known so TCP direct downloads/streams can kernel-bypass (pair with Selective FakeIP to avoid shared CDN IP ambiguity)";
+
+    public static string TbProxyOnlyFakeIP =>
+        IsZh ? "仅代理域名使用 FakeIP"
+             : "FakeIP for proxy domains only";
+
+    public static string TbProxyOnlyFakeIPTips =>
+        IsZh ? "开启后仅对代理域名返回 FakeIP（并自动拦截其 HTTPS/SVCB 记录防止泄漏真实共享 IP），直连域名保持真实双栈 IP 解析"
+             : "Only return FakeIP for proxied domains (and suppress their HTTPS/SVCB records to prevent real shared-IP leaks), keeping real dual-stack IPs for direct domains";
 
     public static string TbTunIncludeInterface =>
         IsZh ? "接管网卡列表 (include_interface)" : "Include Interfaces (include_interface)";
