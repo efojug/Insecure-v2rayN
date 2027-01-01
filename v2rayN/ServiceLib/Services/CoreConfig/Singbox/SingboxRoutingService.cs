@@ -558,6 +558,19 @@ public partial class CoreConfigSingboxService
 
     private List<string> BuildRoutingDirectExe()
     {
+        // On Linux single-core sing-box with auto_route + auto_redirect (validated by LinuxTunOptions),
+        // sing-tun's kernel outbound mark (0x2024) already exempts sing-box's own sockets in nftables.
+        // Skipping automatic process_path rules keeps NeedFindProcess() disabled (unless user routing
+        // rules explicitly match process), avoiding ~25ms /proc/*/fd scans on every new host connection.
+        if (context.LinuxTunOptions is not null
+            && _coreConfig.inbounds.Any(i =>
+                i.type == "tun"
+                && i.auto_route == true
+                && i.auto_redirect == true))
+        {
+            return [];
+        }
+
         var directExeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         var allCoreInfo = CoreInfoManager.Instance.GetCoreInfo();

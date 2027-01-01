@@ -1370,6 +1370,113 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
         await protoSniff.invert.Should().BeNull();
     }
 
+    [Test]
+    public async Task GenerateClientConfigContent_LinuxAutoRedirectSingleCore_ShouldOmitAutoProcessPathRulesAndPreserveFallbackAndUserProcessRules()
+    {
+        var stubExePath = Utils.GetBinPath(Utils.GetExeName("sing-box-client"), nameof(ECoreType.sing_box));
+        var stubDir = Path.GetDirectoryName(stubExePath)!;
+        Directory.CreateDirectory(stubDir);
+        var createdStub = !File.Exists(stubExePath);
+        if (createdStub)
+        {
+            await File.WriteAllBytesAsync(stubExePath, [0x7F, 0x45]);
+        }
+
+        try
+        {
+            var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-proc", "proc");
+            var routingWithNoUserProcess = new RoutingItem
+            {
+                Id = "r-no-proc",
+                Remarks = "no-proc",
+                DomainStrategy = Global.AsIs,
+                DomainStrategy4Singbox = string.Empty,
+                RuleSet = JsonUtils.Serialize(new List<RulesItem>
+                {
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        OutboundTag = Global.DirectTag,
+                        Ip = ["geoip:cn"],
+                    },
+                }),
+            };
+
+            // 1. Linux + single-core sing-box + TUN + auto_route + auto_redirect -> omit automatic process_path rules completely
+            var cfgLinuxAr = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            cfgLinuxAr.TunModeItem.EnableTun = true;
+            cfgLinuxAr.TunModeItem.AutoRoute = true;
+            cfgLinuxAr.TunModeItem.AutoRedirect = true;
+            CoreConfigTestFactory.BindAppManagerConfig(cfgLinuxAr);
+
+            var ctxLinuxAr = LinuxTunValidator.ValidateAndBuildSnapshot(
+                CoreConfigTestFactory.CreateContext(cfgLinuxAr, node, ECoreType.sing_box) with
+                {
+                    IsLinux = true,
+                    IsWindows = false,
+                    IsTunEnabled = true,
+                    RoutingItem = routingWithNoUserProcess,
+                    ProtectCoreTypeList = [ECoreType.Xray, ECoreType.sing_box],
+                },
+                NodeValidatorResult.Empty(),
+                hasIndependentPreCore: false,
+                singboxVersionOverride: new Version(1, 14, 13));
+
+            var sboxLinuxAr = JsonUtils.Deserialize<SingboxConfig>(new CoreConfigSingboxService(ctxLinuxAr).GenerateClientConfigContent().Data!.ToString())!;
+            await sboxLinuxAr.route.auto_detect_interface.Should().BeEqualTo(true);
+            await sboxLinuxAr.route.rules.Any(r => r.process_path is { Count: > 0 } || r.process_name is { Count: > 0 }).Should().BeFalse();
+            await sboxLinuxAr.route.rules.Any(r => r.action == "reject" && r.method == "drop" && r.ip_cidr is { Count: > 0 }).Should().BeTrue();
+            await sboxLinuxAr.route.rules.Any(r => r.action == "hijack-dns" && r.port?.Contains(53) == true).Should().BeTrue();
+
+            // 2. User-configured explicit process rule must still be preserved
+            var routingWithUserProcess = new RoutingItem
+            {
+                Id = "r-user-proc",
+                Remarks = "user-proc",
+                DomainStrategy = Global.AsIs,
+                DomainStrategy4Singbox = string.Empty,
+                RuleSet = JsonUtils.Serialize(new List<RulesItem>
+                {
+                    new()
+                    {
+                        Enabled = true,
+                        RuleType = ERuleType.Routing,
+                        OutboundTag = Global.DirectTag,
+                        Process = ["curl"],
+                    },
+                }),
+            };
+            var ctxUserProc = ctxLinuxAr with { RoutingItem = routingWithUserProcess };
+            var sboxUserProc = JsonUtils.Deserialize<SingboxConfig>(new CoreConfigSingboxService(ctxUserProc).GenerateClientConfigContent().Data!.ToString())!;
+            await sboxUserProc.route.rules.Any(r => r.process_name?.Contains(Utils.GetExeName("curl")) == true).Should().BeTrue();
+            await sboxUserProc.route.rules.Any(r => r.process_path?.Contains(stubExePath) == true).Should().BeFalse();
+
+            // 3. Independent pre-core (or non-auto_redirect) must keep automatic process_path protection rules
+            var ctxPreCore = LinuxTunValidator.ValidateAndBuildSnapshot(
+                CoreConfigTestFactory.CreateContext(cfgLinuxAr, node, ECoreType.sing_box) with
+                {
+                    IsLinux = true,
+                    IsWindows = false,
+                    IsTunEnabled = true,
+                    RoutingItem = routingWithNoUserProcess,
+                    ProtectCoreTypeList = [ECoreType.Xray, ECoreType.sing_box],
+                },
+                NodeValidatorResult.Empty(),
+                hasIndependentPreCore: true,
+                singboxVersionOverride: new Version(1, 14, 13));
+            var sboxPreCore = JsonUtils.Deserialize<SingboxConfig>(new CoreConfigSingboxService(ctxPreCore).GenerateClientConfigContent().Data!.ToString())!;
+            await sboxPreCore.route.rules.Count(r => r.process_path?.Contains(stubExePath) == true).Should().BeEqualTo(2);
+        }
+        finally
+        {
+            if (createdStub && File.Exists(stubExePath))
+            {
+                File.Delete(stubExePath);
+            }
+        }
+    }
+
     private static async Task WriteValidTestSrsStubAsync(string path, byte extraByte = 0x00)
     {
         await using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
