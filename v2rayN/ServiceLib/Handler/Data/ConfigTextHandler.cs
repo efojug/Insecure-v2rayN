@@ -56,6 +56,10 @@ public static class ConfigTextHandler
             LogEnabled = false,
             Loglevel = "warning",
         };
+        if (!Global.SingboxQuicPolicies.Contains(config.CoreBasicItem.QuicPolicy4Sbox))
+        {
+            config.CoreBasicItem.QuicPolicy4Sbox = Global.SingboxQuicPolicyDirectOnly;
+        }
 
         if (config.Inbound == null)
         {

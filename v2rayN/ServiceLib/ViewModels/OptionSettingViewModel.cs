@@ -24,6 +24,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
     [Reactive] public partial string SendThrough { get; set; }
     [Reactive] public partial string BindInterface { get; set; }
     [Reactive] public partial bool EnableCacheFile4Sbox { get; set; }
+    [Reactive] public partial int QuicPolicy4SboxIndex { get; set; } = 1;
     [Reactive] public partial int? HyUpMbps { get; set; }
     [Reactive] public partial int? HyDownMbps { get; set; }
     [Reactive] public partial bool EnableFragment { get; set; }
@@ -207,6 +208,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         SendThrough = _config.CoreBasicItem.SendThrough ?? string.Empty;
         BindInterface = _config.CoreBasicItem.BindInterface ?? string.Empty;
         EnableCacheFile4Sbox = _config.CoreBasicItem.EnableCacheFile4Sbox;
+        QuicPolicy4SboxIndex = LinuxAutoRedirectTexts.QuicPolicyToIndex(_config.CoreBasicItem.QuicPolicy4Sbox);
         HyUpMbps = _config.HysteriaItem.UpMbps;
         HyDownMbps = _config.HysteriaItem.DownMbps;
         EnableFragment = _config.CoreBasicItem.EnableFragment;
@@ -482,6 +484,7 @@ public partial class OptionSettingViewModel : MyReactiveObject, ICloseable
         _config.CoreBasicItem.SendThrough = SendThrough.TrimEx();
         _config.CoreBasicItem.BindInterface = BindInterface.TrimEx();
         _config.CoreBasicItem.EnableCacheFile4Sbox = EnableCacheFile4Sbox;
+        _config.CoreBasicItem.QuicPolicy4Sbox = LinuxAutoRedirectTexts.IndexToQuicPolicy(QuicPolicy4SboxIndex);
         _config.HysteriaItem.UpMbps = HyUpMbps ?? 0;
         _config.HysteriaItem.DownMbps = HyDownMbps ?? 0;
         _config.CoreBasicItem.EnableFragment = EnableFragment;

@@ -1136,7 +1136,7 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             await rules[sniffIdx].rules.Should().NotBeNull();
             await rules[sniffIdx].rules!.Count.Should().BeEqualTo(2);
             await rules[sniffIdx].rules![0].inbound!.SequenceEqual(["tun"]).Should().BeTrue();
-            await rules[sniffIdx].rules![0].network!.SequenceEqual(["tcp"]).Should().BeTrue();
+            await rules[sniffIdx].rules![0].network.Should().BeNull();
             await rules[sniffIdx].rules![0].domain_regex!.SequenceEqual(["."]).Should().BeTrue();
             await rules[sniffIdx].rules![1].rule_set!.SequenceEqual(["geoip-cn"]).Should().BeTrue();
 
@@ -1180,7 +1180,7 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
             await dns53Direct.action.Should().BeNull();
             await dns53Direct.outbound.Should().BeEqualTo(Global.DirectTag);
 
-            var processRule = mainRules.Single(r => r.type == "logical");
+            var processRule = mainRules.Single(r => r.type == "logical" && r.outbound == Global.DirectTag);
             await processRule.action.Should().BeNull();
             await processRule.outbound.Should().BeEqualTo(Global.DirectTag);
 
@@ -1475,6 +1475,689 @@ public class CoreConfigSingboxRoutingTests : CoreConfigSingboxServiceTestsBase
                 File.Delete(stubExePath);
             }
         }
+    }
+
+    [Test]
+    public async Task GenerateClientConfigContent_QuicPolicies_ShouldHandleTemplatesClashModesOverlapAndPreserveTcpAndNon443Udp()
+    {
+        var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-quic", "quic");
+
+        // Verify default policy is direct_only and option helpers map 0/1/2 cleanly
+        var freshCfg = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        await freshCfg.CoreBasicItem.QuicPolicy4Sbox.Should().BeEqualTo(Global.SingboxQuicPolicyDirectOnly);
+        await LinuxAutoRedirectTexts.QuicPolicyToIndex(Global.SingboxQuicPolicyAllowAll).Should().BeEqualTo(0);
+        await LinuxAutoRedirectTexts.QuicPolicyToIndex(Global.SingboxQuicPolicyDirectOnly).Should().BeEqualTo(1);
+        await LinuxAutoRedirectTexts.QuicPolicyToIndex(Global.SingboxQuicPolicyRejectAll).Should().BeEqualTo(2);
+        await LinuxAutoRedirectTexts.IndexToQuicPolicy(0).Should().BeEqualTo(Global.SingboxQuicPolicyAllowAll);
+        await LinuxAutoRedirectTexts.IndexToQuicPolicy(1).Should().BeEqualTo(Global.SingboxQuicPolicyDirectOnly);
+        await LinuxAutoRedirectTexts.IndexToQuicPolicy(2).Should().BeEqualTo(Global.SingboxQuicPolicyRejectAll);
+
+        // Load real built-in Whitelist, Blacklist, and Global templates
+        var rawWhite = EmbedUtils.GetEmbedText(Global.CustomRoutingFileName + "white");
+        var rawBlack = EmbedUtils.GetEmbedText(Global.CustomRoutingFileName + "black");
+        var rawGlobal = EmbedUtils.GetEmbedText(Global.CustomRoutingFileName + "global");
+
+        var normWhite = RoutingRuleUtils.Normalize(JsonUtils.Deserialize<List<RulesItem>>(rawWhite));
+        var normBlack = RoutingRuleUtils.Normalize(JsonUtils.Deserialize<List<RulesItem>>(rawBlack));
+        var normGlobal = RoutingRuleUtils.Normalize(JsonUtils.Deserialize<List<RulesItem>>(rawGlobal));
+
+        // Add a user-customized UDP 443 block rule with extra domain constraint to verify it is preserved,
+        // while the built-in generic unconditional 阻断udp443 is eliminated without mutating RoutingItem.RuleSet.
+        var whiteRulesWithUserBlock = normWhite.Rules.ToList();
+        whiteRulesWithUserBlock.Add(new RulesItem
+        {
+            Enabled = true,
+            RuleType = ERuleType.Routing,
+            Remarks = "user-custom-udp443-block",
+            OutboundTag = Global.BlockTag,
+            Network = "udp",
+            Port = "443",
+            Domain = ["full:blocked-quic.example.com"],
+        });
+        var originalWhiteJson = JsonUtils.Serialize(whiteRulesWithUserBlock);
+
+        SingboxConfig BuildForPolicy(string policy, string ruleSetJson, string? finalTag, bool linuxAutoRedirect = true)
+        {
+            var cfg = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            cfg.CoreBasicItem.QuicPolicy4Sbox = policy;
+            cfg.TunModeItem.EnableTun = true;
+            cfg.TunModeItem.AutoRoute = true;
+            cfg.TunModeItem.AutoRedirect = linuxAutoRedirect;
+            cfg.TunModeItem.AutoBypassDirectRules = true;
+            cfg.TunModeItem.EnableTunDnsReverseMapping = true;
+            cfg.TunModeItem.IcmpRouting = "direct";
+            cfg.TunModeItem.PreMatchBypassRules =
+            [
+                new TunPreMatchBypassItem
+                {
+                    Enabled = true,
+                    Network = ["udp"],
+                    IpCidr = ["198.51.100.50/32"],
+                    PortRange = ["400-500"],
+                    DirectFallback = true,
+                },
+            ];
+            cfg.SimpleDNSItem.FakeIP = true;
+            cfg.SimpleDNSItem.GlobalFakeIp = false;
+            CoreConfigTestFactory.BindAppManagerConfig(cfg);
+
+            var routing = new RoutingItem
+            {
+                Id = $"r-{policy}",
+                Remarks = policy,
+                RuleSet = ruleSetJson,
+                FinalOutboundTag = finalTag ?? string.Empty,
+                DomainStrategy = Global.AsIs,
+                DomainStrategy4Singbox = string.Empty,
+            };
+
+            var baseCtx = CoreConfigTestFactory.CreateContext(cfg, node, ECoreType.sing_box) with
+            {
+                IsLinux = true,
+                IsWindows = false,
+                IsTunEnabled = true,
+                RoutingItem = routing,
+            };
+            var ctx = LinuxTunValidator.ValidateAndBuildSnapshot(
+                baseCtx,
+                NodeValidatorResult.Empty(),
+                hasIndependentPreCore: false,
+                singboxVersionOverride: new Version(1, 14, 13));
+
+            var ret = new CoreConfigSingboxService(ctx).GenerateClientConfigContent();
+            if (!ret.Success)
+            {
+                throw new InvalidOperationException(ret.Msg);
+            }
+            if (routing.RuleSet != ruleSetJson)
+            {
+                throw new InvalidOperationException("RoutingItem.RuleSet was mutated!");
+            }
+            return JsonUtils.Deserialize<SingboxConfig>(ret.Data!.ToString())!;
+        }
+
+        var whiteAllow = BuildForPolicy(Global.SingboxQuicPolicyAllowAll, originalWhiteJson, normWhite.FinalOutboundTag);
+        var whiteDirectOnly = BuildForPolicy(Global.SingboxQuicPolicyDirectOnly, originalWhiteJson, normWhite.FinalOutboundTag);
+        var whiteRejectAll = BuildForPolicy(Global.SingboxQuicPolicyRejectAll, originalWhiteJson, normWhite.FinalOutboundTag);
+
+        var blackDirectOnly = BuildForPolicy(Global.SingboxQuicPolicyDirectOnly, JsonUtils.Serialize(normBlack.Rules), normBlack.FinalOutboundTag);
+        var blackRawDirectOnly = BuildForPolicy(Global.SingboxQuicPolicyDirectOnly, rawBlack, null);
+        var globalDirectOnly = BuildForPolicy(Global.SingboxQuicPolicyDirectOnly, JsonUtils.Serialize(normGlobal.Rules), normGlobal.FinalOutboundTag);
+
+        // 1. User-customized block rule with domain constraint must be preserved in all 3 policies
+        foreach (var c in new[] { whiteAllow, whiteDirectOnly, whiteRejectAll })
+        {
+            await c.route.rules.Any(r =>
+                r.action == "reject"
+                && r.network?.Contains("udp") == true
+                && r.port?.Contains(443) == true
+                && r.domain?.Contains("blocked-quic.example.com") == true).Should().BeTrue();
+
+            // Google proxy rule must NEVER have its network mutated
+            var googleProxyRules = c.route.rules.Where(r =>
+                r.outbound == Global.ProxyTag
+                && r.rule_set?.Contains("geosite-google") == true).ToList();
+            await googleProxyRules.Should().NotBeEmpty();
+            await googleProxyRules.All(r => r.network is null).Should().BeTrue();
+        }
+
+        // 2. allow_all: zero generic unconditional UDP 443 reject rules anywhere; both direct and proxy allow UDP 443
+        await whiteAllow.route.rules.Any(IsFlatUnconditionalUdp443Reject).Should().BeFalse();
+        await SimulateRoute(whiteAllow, new("udp", 443, Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("proxy");
+        await SimulateRoute(whiteAllow, new("udp", 443, Domain: "www.bilibili.com", RuleSets: ["geosite-cn", "geoip-cn"])).Decision.Should().BeEqualTo("bypass");
+        await SimulateRoute(whiteAllow, new("udp", 443, Domain: "unlisted-overseas.example")).Decision.Should().BeEqualTo("proxy");
+        await SimulateRoute(whiteAllow, new("udp", 443, Domain: "blocked-quic.example.com")).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(whiteAllow, new("udp", 443, ClashMode: "Global", Domain: "www.bilibili.com", RuleSets: ["geosite-cn"])).Decision.Should().BeEqualTo("proxy");
+        await SimulateRoute(whiteAllow, new("udp", 443, ClashMode: "Direct", Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("direct");
+
+        // 3. direct_only on Whitelist & Global (final = proxy):
+        //    - Built-in generic pre-sniff/main 阻断udp443 removed, only trailing fallback flat UDP 443 reject exists at end
+        await whiteDirectOnly.route.rules.Count(IsFlatUnconditionalUdp443Reject).Should().BeEqualTo(1);
+        await IsFlatUnconditionalUdp443Reject(whiteDirectOnly.route.rules.Last()).Should().BeTrue();
+        await globalDirectOnly.route.rules.Count(IsFlatUnconditionalUdp443Reject).Should().BeEqualTo(1);
+        await IsFlatUnconditionalUdp443Reject(globalDirectOnly.route.rules.Last()).Should().BeTrue();
+
+        //    - Direct allows UDP 443; Proxy (explicit rule & final fallback) rejects UDP 443
+        await SimulateRoute(whiteDirectOnly, new("udp", 443, Domain: "www.bilibili.com", RuleSets: ["geosite-cn", "geoip-cn"])).Decision.Should().BeEqualTo("bypass");
+        await SimulateRoute(whiteDirectOnly, new("udp", 443, Ip: "192.168.1.10", IpIsPrivate: true)).Decision.Should().BeEqualTo("bypass");
+        await SimulateRoute(whiteDirectOnly, new("udp", 443, Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(whiteDirectOnly, new("udp", 443, Domain: "unlisted-overseas.example")).Decision.Should().BeEqualTo("reject");
+
+        //    - Overlapping domain in BOTH geosite-google and geosite-cn:
+        //      In Whitelist (geosite-google precedes geosite-cn), paired reject rejects UDP 443 instead of leaking to geosite-cn -> direct, while TCP 443 still proxies!
+        await SimulateRoute(whiteDirectOnly, new("udp", 443, Domain: "dl.google.com", RuleSets: ["geosite-google", "geosite-cn"])).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(whiteDirectOnly, new("tcp", 443, Domain: "dl.google.com", RuleSets: ["geosite-google", "geosite-cn"])).Decision.Should().BeEqualTo("proxy");
+
+        //      Conversely, if user places geosite-cn -> direct BEFORE geosite-google -> proxy, overlapping domain takes direct (allows UDP 443)!
+        var cnFirstRulesJson = JsonUtils.Serialize(new List<RulesItem>
+        {
+            new() { Enabled = true, RuleType = ERuleType.Routing, OutboundTag = Global.DirectTag, Domain = ["geosite:cn"] },
+            new() { Enabled = true, RuleType = ERuleType.Routing, OutboundTag = Global.ProxyTag, Domain = ["geosite:google"] },
+        });
+        var cnFirstDirectOnly = BuildForPolicy(Global.SingboxQuicPolicyDirectOnly, cnFirstRulesJson, Global.ProxyTag);
+        await SimulateRoute(cnFirstDirectOnly, new("udp", 443, Domain: "dl.google.com", RuleSets: ["geosite-google", "geosite-cn"])).Decision.Should().BeEqualTo("bypass");
+        await SimulateRoute(cnFirstDirectOnly, new("udp", 443, Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("reject");
+
+        //    - Clash Modes under direct_only: Direct allows UDP 443, Global rejects UDP 443 (while proxying TCP 443 & UDP 3478)
+        await SimulateRoute(whiteDirectOnly, new("udp", 443, ClashMode: "Direct", Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("direct");
+        await SimulateRoute(whiteDirectOnly, new("udp", 443, ClashMode: "Global", Domain: "www.bilibili.com", RuleSets: ["geosite-cn"])).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(whiteDirectOnly, new("tcp", 443, ClashMode: "Global", Domain: "www.bilibili.com", RuleSets: ["geosite-cn"])).Decision.Should().BeEqualTo("proxy");
+        await SimulateRoute(whiteDirectOnly, new("udp", 3478, ClashMode: "Global", Domain: "stun.l.google.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("proxy");
+
+        // 4. direct_only on Blacklist (final = direct, both normalized and raw un-normalized):
+        //    - NO trailing UDP 443 fallback reject appended; unlisted domains allow UDP 443 direct, explicit GFW/Google proxy rules reject UDP 443!
+        await blackDirectOnly.route.rules.Any(IsFlatUnconditionalUdp443Reject).Should().BeFalse();
+        await blackRawDirectOnly.route.rules.Any(IsFlatUnconditionalUdp443Reject).Should().BeFalse();
+        await SimulateRoute(blackDirectOnly, new("udp", 443, Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(blackDirectOnly, new("tcp", 443, Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("proxy");
+        await SimulateRoute(blackDirectOnly, new("udp", 443, Domain: "unlisted-domestic.example")).Decision.Should().BeEqualTo("direct");
+        await SimulateRoute(blackRawDirectOnly, new("udp", 443, Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(blackRawDirectOnly, new("udp", 443, Domain: "unlisted-domestic.example")).Decision.Should().BeEqualTo("direct");
+
+        // 5. reject_all: covers early PreMatchBypassRules, hoisted AutoBypassDirectRules, and Clash Direct/Global/Rule,
+        //    while keeping core anti-loop drop & ICMP protection ahead of it!
+        var rejectAllRules = whiteRejectAll.route.rules;
+        var antiLoopDropIdx = rejectAllRules.FindIndex(r => r.action == "reject" && r.method == "drop" && r.ip_cidr is { Count: > 0 });
+        var icmpRuleIdx = rejectAllRules.FindIndex(r => r.network?.Contains("icmp") == true);
+        var flatUdp443Idx = rejectAllRules.FindIndex(IsFlatUnconditionalUdp443Reject);
+        var preMatchBypassIdx = rejectAllRules.FindIndex(r => r.action == "bypass" && r.ip_cidr?.Contains("198.51.100.50/32") == true);
+        var clashDirectIdx = rejectAllRules.FindIndex(r => r.clash_mode == nameof(ERuleMode.Direct));
+        var clashGlobalIdx = rejectAllRules.FindIndex(r => r.clash_mode == nameof(ERuleMode.Global));
+
+        await (antiLoopDropIdx >= 0 && icmpRuleIdx > antiLoopDropIdx).Should().BeTrue();
+        await (flatUdp443Idx > icmpRuleIdx).Should().BeTrue();
+        await (flatUdp443Idx < preMatchBypassIdx && flatUdp443Idx < clashDirectIdx && flatUdp443Idx < clashGlobalIdx).Should().BeTrue();
+
+        await SimulateRoute(whiteRejectAll, new("udp", 443, Ip: "198.51.100.50")).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(whiteRejectAll, new("udp", 443, Ip: "192.168.1.10", IpIsPrivate: true)).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(whiteRejectAll, new("udp", 443, ClashMode: "Direct", Domain: "www.bilibili.com", RuleSets: ["geosite-cn"])).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(whiteRejectAll, new("udp", 443, ClashMode: "Global", Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(whiteRejectAll, new("udp", 443, Domain: "www.bilibili.com", RuleSets: ["geosite-cn", "geoip-cn"])).Decision.Should().BeEqualTo("reject");
+
+        // 6. Non-443 UDP (e.g. STUN 3478, game 27015, bypass 450) and TCP routing remain completely unaffected across all 3 policies!
+        foreach (var c in new[] { whiteAllow, whiteDirectOnly, whiteRejectAll })
+        {
+            await SimulateRoute(c, new("udp", 3478, Domain: "stun.l.google.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("proxy");
+            await SimulateRoute(c, new("udp", 3478, Domain: "stun.qq.com", RuleSets: ["geosite-cn", "geoip-cn"])).Decision.Should().BeEqualTo("bypass");
+            await SimulateRoute(c, new("udp", 450, Ip: "198.51.100.50")).Decision.Should().BeEqualTo("bypass");
+            await SimulateRoute(c, new("tcp", 443, Domain: "www.youtube.com", RuleSets: ["geosite-google"])).Decision.Should().BeEqualTo("proxy");
+            await SimulateRoute(c, new("tcp", 443, Domain: "www.bilibili.com", RuleSets: ["geosite-cn", "geoip-cn"])).Decision.Should().BeEqualTo("bypass");
+            await SimulateRoute(c, new("tcp", 80, Domain: "unlisted-overseas.example")).Decision.Should().BeEqualTo("proxy");
+
+            // 7. DNS must NEVER generate NXDOMAIN due to QUIC reject policy, while keeping Selective FakeIP Type 64/65 NOERROR intact
+            await (c.dns?.rules ?? []).Any(r => r.rcode == "NXDOMAIN").Should().BeFalse();
+            await (c.dns?.rules ?? []).Any(r =>
+                r.action == "predefined"
+                && r.rcode == "NOERROR"
+                && r.query_type != null
+                && r.query_type.SequenceEqual([64, 65])
+                && r.rule_set?.Contains("geosite-google") == true).Should().BeTrue();
+        }
+
+        // Also verify core process protection (lstDirectExe) stays BEFORE reject_all when independent pre-core / non-auto_redirect is used
+        var stubExePath = Utils.GetBinPath(Utils.GetExeName("sing-box-client"), nameof(ECoreType.sing_box));
+        Directory.CreateDirectory(Path.GetDirectoryName(stubExePath)!);
+        var createdStub = !File.Exists(stubExePath);
+        if (createdStub)
+        {
+            await File.WriteAllBytesAsync(stubExePath, [0x7F, 0x45]);
+        }
+        try
+        {
+            var cfgNonAr = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+            cfgNonAr.CoreBasicItem.QuicPolicy4Sbox = Global.SingboxQuicPolicyRejectAll;
+            cfgNonAr.TunModeItem.EnableTun = true;
+            cfgNonAr.TunModeItem.AutoRoute = true;
+            cfgNonAr.TunModeItem.AutoRedirect = false;
+            CoreConfigTestFactory.BindAppManagerConfig(cfgNonAr);
+
+            var ctxNonAr = CoreConfigTestFactory.CreateContext(cfgNonAr, node, ECoreType.sing_box) with
+            {
+                IsTunEnabled = true,
+                ProtectCoreTypeList = [ECoreType.sing_box],
+            };
+            var sboxNonAr = JsonUtils.Deserialize<SingboxConfig>(new CoreConfigSingboxService(ctxNonAr).GenerateClientConfigContent().Data!.ToString())!;
+            var coreProcDirectIdx = sboxNonAr.route.rules.FindIndex(r => r.outbound == Global.DirectTag && r.process_path?.Contains(stubExePath) == true);
+            var rejectAllIdx = sboxNonAr.route.rules.FindIndex(IsFlatUnconditionalUdp443Reject);
+            await (coreProcDirectIdx >= 0 && rejectAllIdx > coreProcDirectIdx).Should().BeTrue();
+        }
+        finally
+        {
+            if (createdStub && File.Exists(stubExePath))
+            {
+                File.Delete(stubExePath);
+            }
+        }
+    }
+
+    [Test]
+    public async Task GenerateClientConfigContent_QuicDirectOnly_ShouldHandlePortRangeNestedLogicalPreSniffGoogleHoistingUdpSkipSniffAndXrayIsolation()
+    {
+        var node = CoreConfigTestFactory.CreateSocksNode(ECoreType.sing_box, "n-quic-adv", "quic-adv");
+
+        // Routing table where 阻断udp443 + 绕过局域网IP precede 代理Google (so 代理Google is hoisted before sniff!),
+        // followed by port_range proxy rules, nested logical proxy rule (domain + negated IP + multi-type process), and CN direct rules.
+        var routingItem = new RoutingItem
+        {
+            Id = "r-quic-adv",
+            Remarks = "quic-adv",
+            FinalOutboundTag = Global.DirectTag,
+            DomainStrategy = Global.AsIs,
+            DomainStrategy4Singbox = string.Empty,
+            RuleSet = JsonUtils.Serialize(new List<RulesItem>
+            {
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "阻断udp443",
+                    OutboundTag = Global.BlockTag,
+                    Network = "udp",
+                    Port = "443",
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "绕过局域网IP",
+                    OutboundTag = Global.DirectTag,
+                    Ip = ["geoip:private"],
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "代理Google",
+                    OutboundTag = Global.ProxyTag,
+                    Domain = ["geosite:google"],
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "proxy-port-range-covering-443",
+                    OutboundTag = Global.ProxyTag,
+                    Port = "80,400-500",
+                    Domain = ["domain:range443.example"],
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "proxy-port-range-not-covering-443",
+                    OutboundTag = Global.ProxyTag,
+                    Port = "1000-2000",
+                    Domain = ["domain:no443.example"],
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "proxy-tcp-only",
+                    OutboundTag = Global.ProxyTag,
+                    Network = "tcp",
+                    Port = "443",
+                    Domain = ["domain:tcponly.example"],
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "proxy-nested-logical",
+                    OutboundTag = Global.ProxyTag,
+                    Port = "80,400-450",
+                    Domain = ["domain:nested.example"],
+                    Ip = ["!geoip:cn"],
+                    Process = ["chrome", "/opt/browser/chromium"],
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "绕过中国IP",
+                    OutboundTag = Global.DirectTag,
+                    Ip = ["geoip:cn"],
+                },
+                new()
+                {
+                    Enabled = true,
+                    RuleType = ERuleType.Routing,
+                    Remarks = "绕过中国域名",
+                    OutboundTag = Global.DirectTag,
+                    Domain = ["geosite:cn"],
+                },
+            }),
+        };
+
+        var cfg = CoreConfigTestFactory.CreateConfig(ECoreType.sing_box);
+        cfg.CoreBasicItem.QuicPolicy4Sbox = Global.SingboxQuicPolicyDirectOnly;
+        cfg.TunModeItem.EnableTun = true;
+        cfg.TunModeItem.AutoRoute = true;
+        cfg.TunModeItem.AutoRedirect = true;
+        cfg.TunModeItem.AutoBypassDirectRules = true;
+        cfg.TunModeItem.EnableTunDnsReverseMapping = true;
+        cfg.SimpleDNSItem.BlockBindingQuery = true;
+        CoreConfigTestFactory.BindAppManagerConfig(cfg);
+
+        var ctx = LinuxTunValidator.ValidateAndBuildSnapshot(
+            CoreConfigTestFactory.CreateContext(cfg, node, ECoreType.sing_box) with
+            {
+                IsLinux = true,
+                IsWindows = false,
+                IsTunEnabled = true,
+                RoutingItem = routingItem,
+            },
+            NodeValidatorResult.Empty(),
+            hasIndependentPreCore: false,
+            singboxVersionOverride: new Version(1, 14, 13));
+
+        var sbox = JsonUtils.Deserialize<SingboxConfig>(new CoreConfigSingboxService(ctx).GenerateClientConfigContent().Data!.ToString())!;
+        var rules = sbox.route.rules;
+        var sniffIdx = rules.FindIndex(r => r.action == "sniff");
+        await (sniffIdx > 0).Should().BeTrue();
+
+        // 1. Google proxy rule MUST retain pre-sniff hoisting, keep network == null, and have its paired logical reject immediately before it!
+        var preSniffRules = rules.Take(sniffIdx).ToList();
+        var hoistedGoogleIdx = preSniffRules.FindIndex(r => r.outbound == Global.ProxyTag && r.rule_set?.Contains("geosite-google") == true);
+        await (hoistedGoogleIdx > 0).Should().BeTrue();
+        await preSniffRules[hoistedGoogleIdx].network.Should().BeNull();
+
+        var hoistedGooglePair = preSniffRules[hoistedGoogleIdx - 1];
+        await hoistedGooglePair.type.Should().BeEqualTo("logical");
+        await hoistedGooglePair.mode.Should().BeEqualTo("and");
+        await hoistedGooglePair.action.Should().BeEqualTo("reject");
+        await hoistedGooglePair.outbound.Should().BeNull();
+        await hoistedGooglePair.rules![0].network!.SequenceEqual(["udp"]).Should().BeTrue();
+        await hoistedGooglePair.rules[0].port!.SequenceEqual([443]).Should().BeTrue();
+        await hoistedGooglePair.rules[1].rule_set!.SequenceEqual(["geosite-google"]).Should().BeTrue();
+        await hoistedGooglePair.rules[1].outbound.Should().BeNull();
+
+        // FakeIP / known-domain Google TCP matches hoisted Google proxy BEFORE sniff, while Google UDP 443 is rejected BEFORE sniff!
+        var preSniffGoogleTcp = SimulateRoute(sbox, new("tcp", 443, Inbound: "tun", PreKnownDomain: "www.google.com", RuleSets: ["geosite-google"]));
+        await preSniffGoogleTcp.Decision.Should().BeEqualTo("proxy");
+        await preSniffGoogleTcp.RanSniff.Should().BeFalse();
+
+        var preSniffGoogleUdp = SimulateRoute(sbox, new("udp", 443, Inbound: "tun", PreKnownDomain: "www.google.com", RuleSets: ["geosite-google"]));
+        await preSniffGoogleUdp.Decision.Should().BeEqualTo("reject");
+        await preSniffGoogleUdp.RanSniff.Should().BeFalse();
+
+        // 2. Domestic UDP (both UDP 443 QUIC and UDP 27015) with DNS reverse-mapped domain + geoip-cn skips sniff and enters bypass!
+        var domesticQuicWithRevDns = SimulateRoute(sbox, new("udp", 443, Inbound: "tun", PreKnownDomain: "www.bilibili.com", RuleSets: ["geosite-cn", "geoip-cn"]));
+        await domesticQuicWithRevDns.RanSniff.Should().BeFalse();
+        await domesticQuicWithRevDns.Decision.Should().BeEqualTo("bypass");
+
+        var domesticGameUdpWithRevDns = SimulateRoute(sbox, new("udp", 27015, Inbound: "tun", PreKnownDomain: "relay.perfectworld.com", RuleSets: ["geoip-cn"]));
+        await domesticGameUdpWithRevDns.RanSniff.Should().BeFalse();
+        await domesticGameUdpWithRevDns.Decision.Should().BeEqualTo("bypass");
+
+        // UDP without reverse-mapped domain or to foreign IP still runs sniff
+        var unknownDomainUdp = SimulateRoute(sbox, new("udp", 443, Inbound: "tun", PreKnownDomain: null, SniffedDomain: "www.google.com", RuleSets: ["geosite-google"]));
+        await unknownDomainUdp.RanSniff.Should().BeTrue();
+        await unknownDomainUdp.Decision.Should().BeEqualTo("reject");
+
+        var foreignRevDnsUdp = SimulateRoute(sbox, new("udp", 443, Inbound: "tun", PreKnownDomain: "cdn.example.net", RuleSets: []));
+        await foreignRevDnsUdp.RanSniff.Should().BeTrue();
+        await foreignRevDnsUdp.Decision.Should().BeEqualTo("direct");
+
+        // 3. Port-range & TCP-only & Nested-logical proxy rules
+        var rangeProxyIdx = rules.FindLastIndex(r => r.outbound == Global.ProxyTag && r.domain_suffix?.Contains("range443.example") == true);
+        await (rangeProxyIdx > sniffIdx).Should().BeTrue();
+        // Original rule's port & port_range must NOT be overwritten
+        await rules[rangeProxyIdx].port!.SequenceEqual([80]).Should().BeTrue();
+        await rules[rangeProxyIdx].port_range!.SequenceEqual(["400:500"]).Should().BeTrue();
+        await rules[rangeProxyIdx].network.Should().BeNull();
+        await rules[rangeProxyIdx - 1].action.Should().BeEqualTo("reject");
+        await rules[rangeProxyIdx - 1].type.Should().BeEqualTo("logical");
+
+        // Proxy rules that cannot match UDP 443 (port 1000:2000 or network=tcp) must NOT have paired reject rules inserted before them
+        var no443ProxyIdx = rules.FindLastIndex(r => r.outbound == Global.ProxyTag && r.domain_suffix?.Contains("no443.example") == true);
+        await (rules[no443ProxyIdx - 1].action == "reject").Should().BeFalse();
+        var tcpOnlyProxyIdx = rules.FindLastIndex(r => r.outbound == Global.ProxyTag && r.domain_suffix?.Contains("tcponly.example") == true);
+        await (rules[tcpOnlyProxyIdx - 1].action == "reject").Should().BeFalse();
+
+        // Port-range simulation: UDP 443 rejected, UDP 444 proxied, TCP 443 proxied
+        await SimulateRoute(sbox, new("udp", 443, SniffedDomain: "a.range443.example")).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(sbox, new("udp", 444, SniffedDomain: "a.range443.example")).Decision.Should().BeEqualTo("proxy");
+        await SimulateRoute(sbox, new("tcp", 443, SniffedDomain: "a.range443.example")).Decision.Should().BeEqualTo("proxy");
+
+        // Nested logical simulation: (port 80 or 400:450) && domain:nested.example && !geoip-cn && (chrome OR /opt/browser/chromium)
+        var procPath = Utils.IsWindows() ? @"\opt\browser\chromium" : "/opt/browser/chromium";
+        await SimulateRoute(sbox, new("udp", 443, SniffedDomain: "app.nested.example", ProcessName: Utils.GetExeName("chrome"))).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(sbox, new("udp", 443, SniffedDomain: "app.nested.example", ProcessPath: procPath)).Decision.Should().BeEqualTo("reject");
+        await SimulateRoute(sbox, new("tcp", 443, SniffedDomain: "app.nested.example", ProcessName: Utils.GetExeName("chrome"))).Decision.Should().BeEqualTo("proxy");
+        // Non-matching process falls through to final=direct (allowing UDP 443!)
+        await SimulateRoute(sbox, new("udp", 443, SniffedDomain: "app.nested.example", ProcessName: Utils.GetExeName("curl"))).Decision.Should().BeEqualTo("direct");
+        // Matching geoip-cn fails !geoip-cn so it falls through to geoip-cn -> bypass!
+        await SimulateRoute(sbox, new("udp", 443, SniffedDomain: "app.nested.example", ProcessName: Utils.GetExeName("chrome"), RuleSets: ["geoip-cn"])).Decision.Should().BeEqualTo("bypass");
+
+        // BlockBindingQuery preserved in DNS without NXDOMAIN
+        await (sbox.dns?.rules ?? []).Any(r => r.rcode == "NXDOMAIN").Should().BeFalse();
+        await (sbox.dns?.rules ?? []).Any(r => r.action == "predefined" && r.rcode == "NOERROR" && r.query_type != null && r.query_type.SequenceEqual([64, 65])).Should().BeTrue();
+
+        // 4. Fallback when no managed direct geoip exists: conditional sniff retains network=["tcp"]
+        var noGeoIpRouting = new RoutingItem
+        {
+            Id = "r-no-geoip",
+            Remarks = "no-geoip",
+            DomainStrategy = Global.AsIs,
+            DomainStrategy4Singbox = string.Empty,
+            RuleSet = JsonUtils.Serialize(new List<RulesItem>
+            {
+                new() { Enabled = true, RuleType = ERuleType.Routing, OutboundTag = Global.DirectTag, Domain = ["geosite:cn"] },
+            }),
+        };
+        var sboxNoGeoIp = JsonUtils.Deserialize<SingboxConfig>(
+            new CoreConfigSingboxService(ctx with { RoutingItem = noGeoIpRouting }).GenerateClientConfigContent().Data!.ToString())!;
+        var fallbackSniff = sboxNoGeoIp.route.rules.Single(r => r.action == "sniff");
+        await fallbackSniff.type.Should().BeNull();
+        await fallbackSniff.inbound!.SequenceEqual(["tun"]).Should().BeTrue();
+        await fallbackSniff.network!.SequenceEqual(["tcp"]).Should().BeTrue();
+        await fallbackSniff.domain_regex!.SequenceEqual(["."]).Should().BeTrue();
+        await fallbackSniff.invert.Should().BeEqualTo(true);
+
+        // 5. Xray core config generation must be completely unaffected by QuicPolicy4Sbox
+        var xrayNode = CoreConfigTestFactory.CreateSocksNode(ECoreType.Xray, "n-xray", "xray");
+        string BuildXrayWithPolicy(string quicPolicy)
+        {
+            var xCfg = CoreConfigTestFactory.CreateConfig(ECoreType.Xray);
+            xCfg.CoreBasicItem.QuicPolicy4Sbox = quicPolicy;
+            CoreConfigTestFactory.BindAppManagerConfig(xCfg);
+            var xCtx = CoreConfigTestFactory.CreateContext(xCfg, xrayNode, ECoreType.Xray) with { RoutingItem = routingItem };
+            var xRet = new CoreConfigV2rayService(xCtx).GenerateClientConfigContent();
+            return xRet.Data!.ToString()!;
+        }
+        var xrayAllow = BuildXrayWithPolicy(Global.SingboxQuicPolicyAllowAll);
+        var xrayDirectOnly = BuildXrayWithPolicy(Global.SingboxQuicPolicyDirectOnly);
+        var xrayRejectAll = BuildXrayWithPolicy(Global.SingboxQuicPolicyRejectAll);
+        await xrayAllow.Should().BeEqualTo(xrayDirectOnly);
+        await xrayRejectAll.Should().BeEqualTo(xrayDirectOnly);
+    }
+
+    private static bool IsFlatUnconditionalUdp443Reject(Rule4Sbox r)
+    {
+        return r.action == "reject"
+               && r.type is null or "default"
+               && r.network is ["udp"]
+               && r.port is [443]
+               && r.domain is null
+               && r.domain_suffix is null
+               && r.domain_keyword is null
+               && r.domain_regex is null
+               && r.rule_set is null
+               && r.ip_cidr is null
+               && r.ip_is_private is not true
+               && r.clash_mode is null
+               && r.inbound is null
+               && r.process_name is null
+               && r.process_path is null;
+    }
+
+    private sealed record SimulatedFlow(
+        string Network,
+        int Port,
+        string Inbound = "tun",
+        string ClashMode = "Rule",
+        string? Domain = null,
+        string? PreKnownDomain = null,
+        string? SniffedDomain = null,
+        string? Ip = null,
+        bool IpIsPrivate = false,
+        IReadOnlyCollection<string>? RuleSets = null,
+        string? ProcessName = null,
+        string? ProcessPath = null);
+
+    private static (string Decision, bool RanSniff) SimulateRoute(SingboxConfig cfg, SimulatedFlow flow)
+    {
+        var currentDomain = flow.PreKnownDomain ?? flow.Domain;
+        var ranSniff = false;
+
+        foreach (var rule in cfg.route.rules)
+        {
+            if (!MatchesSimulatedRule(rule, flow, currentDomain))
+            {
+                continue;
+            }
+
+            switch (rule.action)
+            {
+                case "sniff":
+                    ranSniff = true;
+                    currentDomain ??= flow.SniffedDomain;
+                    continue;
+                case "resolve" or "route-options":
+                    continue;
+                case "hijack-dns":
+                    return ("hijack-dns", ranSniff);
+                case "reject":
+                    return ("reject", ranSniff);
+                case "bypass":
+                    return ("bypass", ranSniff);
+                case null or "route":
+                    if (!string.IsNullOrEmpty(rule.outbound))
+                    {
+                        return (rule.outbound, ranSniff);
+                    }
+                    break;
+            }
+        }
+
+        return (cfg.route.final ?? Global.ProxyTag, ranSniff);
+    }
+
+    private static bool MatchesSimulatedRule(Rule4Sbox rule, SimulatedFlow flow, string? currentDomain)
+    {
+        bool matched;
+        if (string.Equals(rule.type, "logical", StringComparison.OrdinalIgnoreCase))
+        {
+            var children = rule.rules ?? [];
+            matched = string.Equals(rule.mode, "or", StringComparison.OrdinalIgnoreCase)
+                ? children.Any(c => MatchesSimulatedRule(c, flow, currentDomain))
+                : children.All(c => MatchesSimulatedRule(c, flow, currentDomain));
+        }
+        else
+        {
+            matched = MatchesSimulatedDefaultRule(rule, flow, currentDomain);
+        }
+
+        return rule.invert == true ? !matched : matched;
+    }
+
+    private static bool MatchesSimulatedDefaultRule(Rule4Sbox rule, SimulatedFlow flow, string? currentDomain)
+    {
+        if (!string.IsNullOrEmpty(rule.clash_mode)
+            && !string.Equals(rule.clash_mode, flow.ClashMode, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (rule.inbound is { Count: > 0 }
+            && !rule.inbound.Any(i => string.Equals(i, flow.Inbound, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+        if (rule.network is { Count: > 0 }
+            && !rule.network.Any(n => string.Equals(n, flow.Network, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+        if (rule.protocol is { Count: > 0 })
+        {
+            return false;
+        }
+
+        if (rule.port is { Count: > 0 } || rule.port_range is { Count: > 0 })
+        {
+            var portMatched = rule.port?.Contains(flow.Port) == true
+                              || (rule.port_range?.Any(pr =>
+                              {
+                                  var p = pr.Split(':');
+                                  return p.Length == 2 && int.TryParse(p[0], out var s) && int.TryParse(p[1], out var e) && flow.Port >= s && flow.Port <= e;
+                              }) == true);
+            if (!portMatched)
+            {
+                return false;
+            }
+        }
+
+        // Destination address / domain / rule_set OR-group in sing-box DefaultRule
+        var hasDestGroup = rule.domain is { Count: > 0 }
+                           || rule.domain_suffix is { Count: > 0 }
+                           || rule.domain_keyword is { Count: > 0 }
+                           || rule.domain_regex is { Count: > 0 }
+                           || rule.ip_cidr is { Count: > 0 }
+                           || rule.ip_is_private == true
+                           || rule.rule_set is { Count: > 0 };
+        if (hasDestGroup)
+        {
+            var destMatched = false;
+            if (!string.IsNullOrEmpty(currentDomain))
+            {
+                destMatched |= rule.domain?.Any(d => string.Equals(d, currentDomain, StringComparison.OrdinalIgnoreCase)) == true;
+                destMatched |= rule.domain_suffix?.Any(s =>
+                    string.Equals(currentDomain, s.TrimStart('.'), StringComparison.OrdinalIgnoreCase)
+                    || currentDomain.EndsWith("." + s.TrimStart('.'), StringComparison.OrdinalIgnoreCase)) == true;
+                destMatched |= rule.domain_keyword?.Any(k => currentDomain.Contains(k, StringComparison.OrdinalIgnoreCase)) == true;
+                destMatched |= rule.domain_regex?.Any(rx => Regex.IsMatch(currentDomain, rx)) == true;
+            }
+            if (rule.ip_is_private == true && flow.IpIsPrivate)
+            {
+                destMatched = true;
+            }
+            if (rule.ip_cidr is { Count: > 0 } && !string.IsNullOrEmpty(flow.Ip))
+            {
+                destMatched |= rule.ip_cidr.Any(c => string.Equals(c.Split('/')[0], flow.Ip, StringComparison.OrdinalIgnoreCase));
+            }
+            if (rule.rule_set is { Count: > 0 } && flow.RuleSets is { Count: > 0 })
+            {
+                destMatched |= rule.rule_set.Any(rs =>
+                {
+                    if (rs.StartsWith("geosite-", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(currentDomain))
+                    {
+                        return false;
+                    }
+                    return flow.RuleSets.Contains(rs, StringComparer.OrdinalIgnoreCase);
+                });
+            }
+
+            if (!destMatched)
+            {
+                return false;
+            }
+        }
+
+        var hasProcGroup = rule.process_name is { Count: > 0 } || rule.process_path is { Count: > 0 };
+        if (hasProcGroup)
+        {
+            var procMatched = (!string.IsNullOrEmpty(flow.ProcessName)
+                               && rule.process_name?.Any(p => string.Equals(p, flow.ProcessName, StringComparison.OrdinalIgnoreCase)) == true)
+                              || (!string.IsNullOrEmpty(flow.ProcessPath)
+                                  && rule.process_path?.Any(p => string.Equals(p, flow.ProcessPath, StringComparison.OrdinalIgnoreCase)) == true);
+            if (!procMatched)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static async Task WriteValidTestSrsStubAsync(string path, byte extraByte = 0x00)

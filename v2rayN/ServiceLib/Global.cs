@@ -115,6 +115,9 @@ public class Global
     public const string SingboxFakeDNSTag = "fake-dns";
     public const string SingboxSrsDownloadHttpClientTag = "srs-download-http-client";
     public const string SingboxBridgeTag = "bridge-out";
+    public const string SingboxQuicPolicyAllowAll = "allow_all";
+    public const string SingboxQuicPolicyDirectOnly = "direct_only";
+    public const string SingboxQuicPolicyRejectAll = "reject_all";
 
     public const int Hysteria2DefaultHopInt = 30;
     public const string PolicyGroupExcludeKeywords = @"剩余|过期|到期|重置|[Rr]emaining|[Ee]xpir|[Rr]eset";
@@ -816,6 +819,13 @@ public class Global
         "unreachable",
         "drop",
         "reply",
+    ];
+
+    public static readonly List<string> SingboxQuicPolicies =
+    [
+        SingboxQuicPolicyAllowAll,
+        SingboxQuicPolicyDirectOnly,
+        SingboxQuicPolicyRejectAll,
     ];
 
     public static readonly List<string> FakeIPRanges =

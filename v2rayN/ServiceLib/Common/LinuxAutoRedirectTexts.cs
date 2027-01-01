@@ -168,4 +168,29 @@ public static class LinuxAutoRedirectTexts
     public static string MsgLinuxTunServiceInstalledOk =>
         IsZh ? "v2rayn-tun 受限系统服务已就绪，今后开机和重启均可免密自动启用 TUN。"
              : "v2rayn-tun restricted system service is ready for unattended TUN startup.";
+
+    public static string TbSettingsQuicPolicy4Sbox =>
+        IsZh ? "UDP 443 / QUIC 策略 (sing-box)" : "UDP 443 / QUIC Policy (sing-box)";
+
+    public static string TbSettingsQuicPolicy4SboxTip =>
+        IsZh ? "全部允许：直连和代理均允许 UDP 443；仅直连允许：直连允许、代理拒绝 UDP 443；全部拒绝：直连和代理均拒绝 UDP 443"
+             : "Allow All: allow UDP 443 on direct & proxy; Direct Only: allow on direct, reject on proxy; Reject All: reject UDP 443 on both";
+
+    public static IReadOnlyList<string> QuicPolicyOptions =>
+        IsZh ? ["全部允许", "仅直连允许", "全部拒绝"]
+             : ["Allow All", "Direct Only", "Reject All"];
+
+    public static int QuicPolicyToIndex(string? policy) => policy switch
+    {
+        Global.SingboxQuicPolicyAllowAll => 0,
+        Global.SingboxQuicPolicyRejectAll => 2,
+        _ => 1,
+    };
+
+    public static string IndexToQuicPolicy(int index) => index switch
+    {
+        0 => Global.SingboxQuicPolicyAllowAll,
+        2 => Global.SingboxQuicPolicyRejectAll,
+        _ => Global.SingboxQuicPolicyDirectOnly,
+    };
 }

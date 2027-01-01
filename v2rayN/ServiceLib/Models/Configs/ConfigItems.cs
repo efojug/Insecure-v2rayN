@@ -21,6 +21,8 @@ public class CoreBasicItem
     public bool EnableFinalFragment { get; set; }
 
     public bool EnableCacheFile4Sbox { get; set; } = true;
+
+    public string QuicPolicy4Sbox { get; set; } = Global.SingboxQuicPolicyDirectOnly;
 }
 
 public class InItem

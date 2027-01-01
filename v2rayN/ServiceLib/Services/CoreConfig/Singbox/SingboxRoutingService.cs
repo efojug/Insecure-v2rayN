@@ -32,6 +32,7 @@ public partial class CoreConfigSingboxService
                 strategy = dialDnsStrategy
             };
 
+            var postCoreProtectionRuleIndex = 0;
             if (context.IsTunEnabled)
             {
                 _coreConfig.route.auto_detect_interface = true;
@@ -110,6 +111,8 @@ public partial class CoreConfigSingboxService
                         method = rejectMethod,
                     });
                 }
+
+                postCoreProtectionRuleIndex = _coreConfig.route.rules.Count;
 
                 if (context.LinuxTunOptions?.PreMatchBypassRules is { Count: > 0 } preMatchBypassRules)
                 {
@@ -247,6 +250,7 @@ public partial class CoreConfigSingboxService
             }
 
             var autoBypassCandidates = new HashSet<Rule4Sbox>(ReferenceEqualityComparer.Instance);
+            var userEmittedRules = new HashSet<Rule4Sbox>(ReferenceEqualityComparer.Instance);
             var sniffingEnabled = _config.Inbound.First().SniffingEnabled;
             if (sniffingEnabled)
             {
@@ -269,6 +273,7 @@ public partial class CoreConfigSingboxService
                     if (preRule != null)
                     {
                         autoBypassCandidates.Add(preRule);
+                        userEmittedRules.Add(preRule);
                     }
                     if (mayBeIncomplete)
                     {
@@ -299,7 +304,6 @@ public partial class CoreConfigSingboxService
                                 new()
                                 {
                                     inbound = [tunInboundTag],
-                                    network = ["tcp"],
                                     domain_regex = ["."],
                                 },
                                 new()
@@ -339,12 +343,15 @@ public partial class CoreConfigSingboxService
             }
 
             var ipRules = new List<RulesItem>();
+            Rule4Sbox? lastMainUserEmittedRule = null;
             foreach (var rule in routingRules)
             {
                 var emittedRule = GenRoutingUserRule(rule);
                 if (emittedRule != null)
                 {
                     autoBypassCandidates.Add(emittedRule);
+                    userEmittedRules.Add(emittedRule);
+                    lastMainUserEmittedRule = emittedRule;
                 }
 
                 if (rule.Ip?.Count > 0)
@@ -357,7 +364,11 @@ public partial class CoreConfigSingboxService
                 _coreConfig.route.rules.Add(resolveRule);
                 foreach (var item2 in ipRules)
                 {
-                    GenRoutingUserRule(item2);
+                    var postResolveRule = GenRoutingUserRule(item2);
+                    if (postResolveRule != null)
+                    {
+                        userEmittedRules.Add(postResolveRule);
+                    }
                 }
             }
 
@@ -375,7 +386,13 @@ public partial class CoreConfigSingboxService
                 _coreConfig.route.final = GenRoutingUserRuleOutbound(finalOutboundTag);
             }
 
+            var lastUserRoutingRule = routingRules.LastOrDefault();
+            var hasEmittedCatchAllUserRule = RoutingRuleUtils.IsCatchAllRule(lastUserRoutingRule)
+                                             && lastMainUserEmittedRule != null
+                                             && _coreConfig.route.rules.Contains(lastMainUserEmittedRule);
+
             OptimizeLinuxDirectRulesToKernelBypass(autoBypassCandidates);
+            ApplyQuicPolicy(postCoreProtectionRuleIndex, userEmittedRules, finalOutboundTag, hasEmittedCatchAllUserRule);
         }
         catch (Exception ex)
         {
@@ -447,6 +464,268 @@ public partial class CoreConfigSingboxService
             rule.action = "bypass";
             rule.outbound = Global.DirectTag;
         }
+    }
+
+    private void ApplyQuicPolicy(
+        int postCoreProtectionRuleIndex,
+        HashSet<Rule4Sbox> userEmittedRules,
+        string finalOutboundTag,
+        bool hasEmittedCatchAllUserRule)
+    {
+        if (_coreConfig.route?.rules is not { } routeRules)
+        {
+            return;
+        }
+
+        var policy = _config.CoreBasicItem?.QuicPolicy4Sbox;
+        if (!Global.SingboxQuicPolicies.Contains(policy))
+        {
+            policy = Global.SingboxQuicPolicyDirectOnly;
+        }
+
+        // Remove built-in generic unconditional UDP 443 reject rules (and their pre-sniff hoisted copies),
+        // while keeping any user-customized block rule that carries additional matching constraints.
+        routeRules.RemoveAll(r => userEmittedRules.Contains(r) && IsGenericUnconditionalUdp443RejectRule(r));
+
+        if (string.Equals(policy, Global.SingboxQuicPolicyAllowAll, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (string.Equals(policy, Global.SingboxQuicPolicyRejectAll, StringComparison.Ordinal))
+        {
+            var insertIdx = Math.Clamp(postCoreProtectionRuleIndex, 0, routeRules.Count);
+            routeRules.Insert(insertIdx, CreateUdp443RejectRule());
+            return;
+        }
+
+        // direct_only (default): pair every proxy-selecting rule capable of matching UDP 443 with a preceding reject rule.
+        for (var i = 0; i < routeRules.Count; i++)
+        {
+            var rule = routeRules[i];
+            if (!IsProxyOutboundRule(rule) || !CanRuleMatchUdp443(rule))
+            {
+                continue;
+            }
+
+            var conditionClone = CloneRuleConditionsOnly(rule);
+            var pairedReject = IsConditionEmpty(conditionClone)
+                ? CreateUdp443RejectRule()
+                : new Rule4Sbox
+                {
+                    type = "logical",
+                    mode = "and",
+                    rules =
+                    [
+                        CreateUdp443MatchRule(),
+                        conditionClone,
+                    ],
+                    action = "reject",
+                };
+
+            routeRules.Insert(i, pairedReject);
+            i++;
+        }
+
+        if (!hasEmittedCatchAllUserRule
+            && !string.Equals(finalOutboundTag, Global.BlockTag, StringComparison.Ordinal)
+            && !string.Equals(_coreConfig.route.final, Global.DirectTag, StringComparison.Ordinal))
+        {
+            routeRules.Add(CreateUdp443RejectRule());
+        }
+    }
+
+    private static Rule4Sbox CreateUdp443MatchRule() => new()
+    {
+        network = ["udp"],
+        port = [443],
+    };
+
+    private static Rule4Sbox CreateUdp443RejectRule() => new()
+    {
+        network = ["udp"],
+        port = [443],
+        action = "reject",
+    };
+
+    private static bool IsProxyOutboundRule(Rule4Sbox rule)
+    {
+        return rule.action is null or "route"
+               && !string.IsNullOrEmpty(rule.outbound)
+               && !string.Equals(rule.outbound, Global.DirectTag, StringComparison.Ordinal);
+    }
+
+    private static bool CanRuleMatchUdp443(Rule4Sbox rule)
+    {
+        return EvaluateUdp443Possibility(rule).CanBeTrue;
+    }
+
+    private static (bool CanBeTrue, bool CanBeFalse) EvaluateUdp443Possibility(Rule4Sbox node)
+    {
+        (bool CanBeTrue, bool CanBeFalse) res;
+        if (string.Equals(node.type, "logical", StringComparison.OrdinalIgnoreCase))
+        {
+            if (node.rules is not { Count: > 0 })
+            {
+                res = (false, true);
+            }
+            else if (string.Equals(node.mode, "or", StringComparison.OrdinalIgnoreCase))
+            {
+                var anyTrue = false;
+                var allFalse = true;
+                foreach (var child in node.rules)
+                {
+                    var (cTrue, cFalse) = EvaluateUdp443Possibility(child);
+                    anyTrue |= cTrue;
+                    allFalse &= cFalse;
+                }
+                res = (anyTrue, allFalse);
+            }
+            else
+            {
+                var allTrue = true;
+                var anyFalse = false;
+                foreach (var child in node.rules)
+                {
+                    var (cTrue, cFalse) = EvaluateUdp443Possibility(child);
+                    allTrue &= cTrue;
+                    anyFalse |= cFalse;
+                }
+                res = (allTrue, anyFalse);
+            }
+        }
+        else
+        {
+            var blocksUdp = node.network is { Count: > 0 }
+                            && !node.network.Any(n => string.Equals(n, "udp", StringComparison.OrdinalIgnoreCase));
+            var hasDestPortConstraint = node.port is { Count: > 0 } || node.port_range is { Count: > 0 };
+            var covers443 = node.port?.Contains(443) == true || PortRangesCoverPort(node.port_range, 443);
+
+            if (blocksUdp || (hasDestPortConstraint && !covers443))
+            {
+                res = (false, true);
+            }
+            else
+            {
+                res = (true, HasConditionsOtherThanNetworkAndDestPort(node));
+            }
+        }
+
+        return node.invert == true ? (res.CanBeFalse, res.CanBeTrue) : res;
+    }
+
+    private static bool IsGenericUnconditionalUdp443RejectRule(Rule4Sbox rule)
+    {
+        if (!string.Equals(rule.action, "reject", StringComparison.Ordinal)
+            || rule.outbound is not null
+            || rule.method is not null
+            || rule.no_drop is not null
+            || rule.invert == true
+            || rule.type is not (null or "default")
+            || rule.rules is { Count: > 0 })
+        {
+            return false;
+        }
+
+        if (rule.network is not { Count: 1 }
+            || !string.Equals(rule.network[0], "udp", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var isOnlyPort443 = (rule.port is [443] && rule.port_range is not { Count: > 0 })
+                            || (rule.port is not { Count: > 0 } && rule.port_range is ["443:443"]);
+        if (!isOnlyPort443)
+        {
+            return false;
+        }
+
+        return !HasConditionsOtherThanNetworkAndDestPort(rule);
+    }
+
+    private static bool HasConditionsOtherThanNetworkAndDestPort(Rule4Sbox rule)
+    {
+        return !string.IsNullOrEmpty(rule.clash_mode)
+               || rule.inbound is { Count: > 0 }
+               || rule.protocol is { Count: > 0 }
+               || rule.geosite is { Count: > 0 }
+               || rule.domain is { Count: > 0 }
+               || rule.domain_suffix is { Count: > 0 }
+               || rule.domain_keyword is { Count: > 0 }
+               || rule.domain_regex is { Count: > 0 }
+               || rule.geoip is { Count: > 0 }
+               || rule.ip_cidr is { Count: > 0 }
+               || rule.ip_is_private == true
+               || rule.source_ip_cidr is { Count: > 0 }
+               || rule.source_ip_is_private == true
+               || rule.source_port is not null
+               || rule.source_port_range is { Count: > 0 }
+               || rule.process_name is { Count: > 0 }
+               || rule.process_path is { Count: > 0 }
+               || rule.rule_set is { Count: > 0 }
+               || rule.network_type is { Count: > 0 }
+               || rule.network_is_expensive is not null
+               || rule.network_is_constrained is not null
+               || rule.wifi_ssid is { Count: > 0 }
+               || rule.wifi_bssid is { Count: > 0 }
+               || rule.query_type is { Count: > 0 }
+               || rule.preferred_by is { Count: > 0 }
+               || !string.IsNullOrEmpty(rule.match_response);
+    }
+
+    private static Rule4Sbox CloneRuleConditionsOnly(Rule4Sbox rule)
+    {
+        var cloned = JsonUtils.DeepCopy(rule)!;
+        StripRuleActionFields(cloned);
+        return cloned;
+    }
+
+    private static void StripRuleActionFields(Rule4Sbox node)
+    {
+        node.action = null;
+        node.outbound = null;
+        node.override_address = null;
+        node.override_port = null;
+        node.method = null;
+        node.no_drop = null;
+        node.sniffer = null;
+        node.timeout = null;
+        node.strategy = null;
+        node.server = null;
+        node.disable_cache = null;
+        node.rewrite_ttl = null;
+        node.client_subnet = null;
+        node.rcode = null;
+        node.answer = null;
+        node.ns = null;
+        node.extra = null;
+        node.tls_fragment = null;
+        node.route_only = null;
+        node.tag = null;
+        node.match_response = null;
+        node.race = null;
+        node.speculative = null;
+
+        if (node.rules is { Count: > 0 })
+        {
+            foreach (var child in node.rules)
+            {
+                StripRuleActionFields(child);
+            }
+        }
+    }
+
+    private static bool IsConditionEmpty(Rule4Sbox rule)
+    {
+        if (string.Equals(rule.type, "logical", StringComparison.OrdinalIgnoreCase))
+        {
+            return rule.rules is not { Count: > 0 } || rule.rules.All(IsConditionEmpty);
+        }
+
+        return rule.network is not { Count: > 0 }
+               && rule.port is not { Count: > 0 }
+               && rule.port_range is not { Count: > 0 }
+               && !HasConditionsOtherThanNetworkAndDestPort(rule);
     }
 
     private static bool CanTryKernelBypassWithDirectFallback(Rule4Sbox node, bool isRoot)
