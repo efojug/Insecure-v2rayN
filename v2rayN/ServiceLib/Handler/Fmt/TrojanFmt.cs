@@ -2,7 +2,7 @@ namespace ServiceLib.Handler.Fmt;
 
 public class TrojanFmt : BaseFmt
 {
-    private static readonly List<string> _insecureExportKeys = new() { "allowInsecure", "insecure" };
+    private static readonly List<string> _insecureQueryKeys = new() { "allowInsecure", "insecure" };
 
     public static ProfileItem? Resolve(string str, out string msg)
     {
@@ -20,12 +20,15 @@ public class TrojanFmt : BaseFmt
         }
 
         item.Address = url.IdnHost;
-        item.Port = url.Port;
+        // The port is optional and defaults to 443
+        // (https://github.com/p4gefau1t/trojan-go/blob/master/docs/content/developer/url.md). Uri.Port
+        // answers -1 for an unregistered scheme carrying no port; an explicit ":0" stays 0.
+        item.Port = url.Port == -1 ? 443 : url.Port;
         item.Remarks = url.GetComponents(UriComponents.Fragment, UriFormat.Unescaped);
         item.Password = Utils.UrlDecode(url.UserInfo);
 
         var query = Utils.ParseQueryString(url.Query);
-        if (HasInsecureQueryFlag(query))
+        if (_insecureQueryKeys.Any(q => GetQueryValue(query, q) == "1"))
         {
             item.AllowInsecure = Global.StringTrue;
         }
@@ -48,7 +51,7 @@ public class TrojanFmt : BaseFmt
         var dicQuery = new Dictionary<string, string>();
         if (item.GetAllowInsecure())
         {
-            _insecureExportKeys.ForEach(q => dicQuery.Add(q, "1"));
+            _insecureQueryKeys.ForEach(q => dicQuery.Add(q, "1"));
         }
         ToUriQuery(item, null, ref dicQuery);
 

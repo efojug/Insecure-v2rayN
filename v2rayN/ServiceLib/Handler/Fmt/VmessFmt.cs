@@ -142,7 +142,7 @@ public class VmessFmt : BaseFmt
         item.Sni = Utils.ToString(vmessQRCode.sni);
         item.Alpn = Utils.ToString(vmessQRCode.alpn);
         item.Fingerprint = Utils.ToString(vmessQRCode.fp);
-        item.AllowInsecure = IsInsecureValue(vmessQRCode.insecure) ? Global.StringTrue : string.Empty;
+        item.AllowInsecure = vmessQRCode.insecure == "1" ? Global.StringTrue : string.Empty;
         item.VerifyPeerCertByName = Utils.ToString(vmessQRCode.vcn);
         item.CertSha = Utils.ToString(vmessQRCode.pcs);
 
@@ -175,10 +175,6 @@ public class VmessFmt : BaseFmt
         {
             VmessSecurity = Global.VmessSecurities.Contains(vmessSecurity) ? vmessSecurity : Global.DefaultSecurity,
         });
-        if (HasInsecureQueryFlag(query))
-        {
-            item.AllowInsecure = Global.StringTrue;
-        }
         ResolveUriQuery(query, ref item);
 
         return item;

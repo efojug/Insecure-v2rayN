@@ -28,7 +28,7 @@ public class AnytlsFmt : BaseFmt
         var query = Utils.ParseQueryString(parsedUrl.Query);
         ResolveUriQuery(query, ref item);
 
-        if (HasInsecureQueryFlag(query))
+        if (GetQueryValue(query, "insecure") == "1")
         {
             item.AllowInsecure = Global.StringTrue;
         }

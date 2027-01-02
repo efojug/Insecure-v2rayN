@@ -253,15 +253,16 @@ public partial class CoreConfigSingboxService
             }
             else if (Utils.IsIpAddress(predefined) && (rule.domain?.Count ?? 0) == 0)
             {
-                // not full match, but an IP address, treat it as predefined answer
-                if (Utils.IsIpv6(predefined))
-                {
-                    rule.answer = new List<string> { $"*. IN AAAA {predefined}" };
-                }
-                else
-                {
-                    rule.answer = new List<string> { $"*. IN A {predefined}" };
-                }
+                // not full match, but IP addresses, treat them as predefined answers
+                // sing-box returns every answer whatever the query type is, so AAAA gets its own rule
+                var ips = kvp.Value.Where(Utils.IsIpAddress).ToList();
+                var ruleAaaa = JsonUtils.DeepCopy(rule);
+                ruleAaaa.query_type = [28];
+                ruleAaaa.answer = ips.Where(Utils.IsIpv6).Select(ip => $"*. IN AAAA {ip}").ToList().NullIfEmpty();
+                _coreConfig.dns.rules.Add(ruleAaaa);
+
+                rule.query_type = [1, 5];
+                rule.answer = ips.Where(ip => !Utils.IsIpv6(ip)).Select(ip => $"*. IN A {ip}").ToList().NullIfEmpty();
             }
             else
             {
@@ -285,38 +286,28 @@ public partial class CoreConfigSingboxService
             var fakeipFilterRule =
                 JsonUtils.Deserialize<Rule4Sbox>(EmbedUtils.GetEmbedText(Global.SingboxFakeIPFilterFileName))!;
             fakeipFilterRule.invert = true;
-            _coreConfig.dns.rules.Add(new()
-            {
-                server = Global.SingboxFakeDNSTag,
-                type = "logical",
-                mode = "and",
-                rewrite_ttl = 1,
-                rules =
-                [
-                    new()
-                    {
-                        query_type = [1, 28], // A and AAAA
-                    },
-                    fakeipFilterRule,
-                ],
-            });
+            var rule4Fake = AddConditionRule(
+                new()
+                {
+                    query_type = [1, 28], // A and AAAA
+                },
+                fakeipFilterRule);
+            rule4Fake.server = Global.SingboxFakeDNSTag;
+            rule4Fake.rewrite_ttl = 1;
+
+            _coreConfig.dns.rules.Add(rule4Fake);
+
             if (simpleDnsItem.BlockBindingQuery != true)
             {
-                _coreConfig.dns.rules.Add(new()
-                {
-                    type = "logical",
-                    mode = "and",
-                    action = "predefined",
-                    rcode = "NOERROR",
-                    rules =
-                    [
-                        new()
-                        {
-                            query_type = [64, 65], // SVCB and HTTPS
-                        },
-                        JsonUtils.DeepCopy(fakeipFilterRule),
-                    ],
-                });
+                var rule4FakeSvcb = AddConditionRule(
+                    new()
+                    {
+                        query_type = [64, 65], // SVCB and HTTPS
+                    },
+                    JsonUtils.DeepCopy(fakeipFilterRule));
+                rule4FakeSvcb.action = "predefined";
+                rule4FakeSvcb.rcode = "NOERROR";
+                _coreConfig.dns.rules.Add(rule4FakeSvcb);
             }
         }
 
@@ -455,13 +446,13 @@ public partial class CoreConfigSingboxService
             {
                 if (simpleDnsItem.FakeIP == true && simpleDnsItem.GlobalFakeIp == false)
                 {
-                    var rule4Fake = JsonUtils.DeepCopy(rule);
+                    var rule4Fake = AddConditionRule(
+                        JsonUtils.DeepCopy(rule),
+                        new()
+                        {
+                            query_type = [1, 28], // A and AAAA
+                        });
                     rule4Fake.server = Global.SingboxFakeDNSTag;
-                    rule4Fake.query_type = new List<int>
-                    {
-                        1,
-                        28,
-                    }; // A and AAAA
                     rule4Fake.rewrite_ttl = 1;
                     _coreConfig.dns.rules.Add(rule4Fake);
 

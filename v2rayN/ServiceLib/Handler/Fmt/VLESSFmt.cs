@@ -2,6 +2,8 @@ namespace ServiceLib.Handler.Fmt;
 
 public class VLESSFmt : BaseFmt
 {
+    private static readonly List<string> _insecureQueryKeys = new() { "allowInsecure", "insecure" };
+
     public static ProfileItem? Resolve(string str, out string msg)
     {
         msg = ResUI.ConfigurationFormatIncorrect;
@@ -29,7 +31,7 @@ public class VLESSFmt : BaseFmt
             Flow = GetQueryValue(query, "flow")
         });
         item.StreamSecurity = GetQueryValue(query, "security");
-        if (HasInsecureQueryFlag(query))
+        if (_insecureQueryKeys.Any(q => GetQueryValue(query, q) == "1"))
         {
             item.AllowInsecure = Global.StringTrue;
         }
@@ -59,8 +61,7 @@ public class VLESSFmt : BaseFmt
         }
         if (item.GetAllowInsecure())
         {
-            dicQuery.Add("allowInsecure", "1");
-            dicQuery.Add("insecure", "1");
+            _insecureQueryKeys.ForEach(q => dicQuery.Add(q, "1"));
         }
         ToUriQuery(item, Global.None, ref dicQuery);
 

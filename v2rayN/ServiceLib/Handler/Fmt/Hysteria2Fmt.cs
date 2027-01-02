@@ -164,7 +164,7 @@ public class Hysteria2Fmt : BaseFmt
 
     private static void ResolveHy2UriQuery(NameValueCollection query, ref ProfileItem item)
     {
-        if (HasInsecureQueryFlag(query))
+        if (GetQueryValue(query, "insecure") == "1")
         {
             item.AllowInsecure = Global.StringTrue;
         }

@@ -195,7 +195,7 @@ public class ProfileItem
     public string Path { get; set; }
 
     public string StreamSecurity { get; set; }
-    public string AllowInsecure { get; set; } = string.Empty;
+    public string AllowInsecure { get; set; }
     public string Sni { get; set; }
     public string Alpn { get; set; } = string.Empty;
     public string Fingerprint { get; set; }
